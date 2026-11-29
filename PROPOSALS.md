@@ -217,7 +217,20 @@ the looper then marks it `promoted` or `declined` here with the date.
   jackson entries in `security-exceptions.yaml` (#28) has no `where`, so it accepts its id in every file, not only
   in the jackson Hazelcast 5.7.0 shades. A `where` glob on the release jar (`server/target/stratum.jar`, looper#182) would
   scope them the way `.trivyignore.yaml` scopes them by purl. They expire 2026-12-03, so the re-examination that
-  expiry forces is the natural time to add it.
+  expiry forces is the natural time to add it. The build's report of 65921d5 (2026-11-28) finds the same shades in
+  `model/target/stratum-model-1.2.0-SNAPSHOT.jar` as well as in `stratum.jar`, so a `where` on the release jar alone
+  would leave the four model-jar findings of each id unaccepted. Scope the entries to both jars, or keep Hazelcast out
+  of the model jar's shade. (nightly scan, 2026-11-29)
+- **Scan `ci/trivy.sh`'s trivy as CI tooling** (2026-11-29, nightly scan; tacplus-dev/looper#225, #226): the
+  build's security report of 65921d5 has 0 CI-tooling findings, but `ci/trivy.sh` installs trivy 0.76.2, the
+  newest release (2026-11-05), for `just audit-jar` and `ci/gates.sh`'s `TRIVY_BIN`. `govulncheck -mode=binary` on
+  that release's checked archive reports 5 reachable advisories: GO-2026-6975 (otel 1.46.0, fixed 1.47.0),
+  GO-2026-6974 (otel/sdk and otel/trace 1.46.0, fixed 1.47.0), GO-2026-6865 (klauspost/compress 1.20.1, fixed
+  1.20.2), GO-2026-6859 (net/http go1.27.3, fixed go1.27.4) and GO-2026-5932 (x/crypto/openpgp 0.58.0). No trivy
+  release fixes them yet. The tool-advisory job (#226) only sees binaries the report scans, so it has nothing to
+  move or except here. Either looper-scan should treat `ci/trivy.sh` as a CI tool script (it isn't `ci/tools.sh`),
+  or stratum should install trivy through a `ci/tools.sh`. Then the next trivy release gets moved, and an advisory
+  still open gets an exception that expires. It needs a looper decision, so it isn't filed as a stratum bug.
 
 ## Promoted / declined
 
