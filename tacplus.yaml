@@ -1,5 +1,5 @@
 language: java
-tacplus: "2.6"
+tacplus: "2.8"
 pkg: com.github.tacplusdev.stratum
 output-dir: model/target/generated-sources
 src: proto
