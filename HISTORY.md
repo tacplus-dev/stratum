@@ -42,3 +42,5 @@ Append-only: add entries at the end, never edit or remove one (CI enforces it). 
 - 2026-11-28 looper issue Pinned images behind their lines: relock (tacplus.lock: tacplus 2.6.15 → 2.6.16, and 1 more) (#53)
 - 2026-11-28 looper issue Call redo as the /system service on tacplus 2.6.16 (no restore-tenant route), released (#54)
 - 2026-11-29 looper release v0.2.6 (https://github.com/tacplus-dev/stratum/releases/tag/v0.2.6)
+- 2026-11-29 looper issue Pinned images behind their lines: relock (tacplus.lock: tacplus 2.6.16 → 2.6.17, and 1 more) (#58)
+- 2026-12-01 looper release v0.2.0 (https://github.com/tacplus-dev/stratum/releases/tag/v0.2.0)
