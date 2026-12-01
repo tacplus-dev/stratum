@@ -164,7 +164,10 @@ the looper then marks it `promoted` or `declined` here with the date.
   every run re-derives the handlers by hand. A short section would save that work: the only downstream calls
   are the redo's `Append` and `Replay` (`RecordStore.commit`, `catchUp`, `GrpcRedoLog`), plus the Hazelcast
   forward to the sequencer (`SequencerCall`). It would also say which carry the write's `trace_id`, which are
-  marked `// trace: unrelated:`, which wait on tacplus-dev/tacplus#327 in a release with a build image (v2.7.1, tacplus-dev/tacplus#954), and which tests assert it.
+  marked `// trace: unrelated:`, and which tests assert it. Since #29 (tacplus 2.8.0, which has
+  tacplus-dev/tacplus#327's field 200 on the sys messages) a write's `Append` and its inline catch-up's `Replay`
+  carry its `trace_id` (`RecordStoreTest`, `GrpcRedoLogTest`); a start's and the keeper's `Replay` and the
+  `Append` stream's opening are the unrelated ones.
 - **tacplus: a member port forward that re-resolves its remote** (2026-11-06, #17): `MemberPort.forward`
   takes an `InetSocketAddress`, so Stratum resolves each other member's name (`stratum-<i>.stratum`) once,
   at start. A peer pod that comes back on a new IP, or whose name does not resolve yet when this member
