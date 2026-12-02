@@ -44,3 +44,8 @@ Append-only: add entries at the end, never edit or remove one (CI enforces it). 
 - 2026-11-29 looper release v0.2.6 (https://github.com/tacplus-dev/stratum/releases/tag/v0.2.6)
 - 2026-11-29 looper issue Pinned images behind their lines: relock (tacplus.lock: tacplus 2.6.16 → 2.6.17, and 1 more) (#58)
 - 2026-12-01 looper release v0.2.0 (https://github.com/tacplus-dev/stratum/releases/tag/v0.2.0)
+- 2026-12-01 looper issue The release build of release/0.1 is red at ecab0b2 (#56)
+- 2026-12-01 looper issue The release build of release/0.1 is red at ecab0b2 (#60)
+- 2026-12-01 looper issue The release build of release/0.1 is red at ecab0b2 (#61)
+- 2026-12-02 looper issue main is red, no change caused it: full red on main-green c8d83b5 too (#69)
+- 2026-12-02 looper release v0.2.7 (https://github.com/tacplus-dev/stratum/releases/tag/v0.2.7)
