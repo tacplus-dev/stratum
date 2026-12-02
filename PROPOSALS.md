@@ -231,6 +231,13 @@ the looper then marks it `promoted` or `declined` here with the date.
   move or except here. Either looper-scan should treat `ci/trivy.sh` as a CI tool script (it isn't `ci/tools.sh`),
   or stratum should install trivy through a `ci/tools.sh`. Then the next trivy release gets moved, and an advisory
   still open gets an exception that expires. It needs a looper decision, so it isn't filed as a stratum bug.
+- **Builds still float on letsencrypt's head** (2026-12-02, #69): #69 pins kernel, eventbus, opa and oauth
+  in `test-depends` to their newest lines on tacplus 2.6, because opa's head moved to 2.7 and stopped every
+  `just generate`. letsencrypt, the test fixture that brings them in, has no release tags, so it is still
+  fetched at its head: when its floor moves past the line stratum pins, or it gains a depends, the gates go
+  red again with no change here. letsencrypt should cut releases, so that stratum can name `letsencrypt@X.Y`.
+  For the long term, tacplus could resolve a depends at the newest tag whose floor the running compiler
+  meets, not at its head (#67's option 2). That change would cover every release line in the fleet, so it needs a tacplus issue.
 
 ## Promoted / declined
 
