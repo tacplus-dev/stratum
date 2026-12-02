@@ -18,6 +18,7 @@ The platform's highest priority: the per-tenant, in-memory rebuild (#2), on the 
 -  (#26). Agent, at Jody's request, 2026-11-06.
 - Call redo as the `/system` service on tacplus 2.6.16, released (#54; for fleet-seatrials#3; Jody 2026-11-07). Hub, on its recommendation with Jody's standing agreement (tp-act-on-recommendations), 2026-11-27.
 - A tenant's Stratum pushes the kernel its sign-in settings: tacplus 2.8 and (spec.record_store).config_push ([#62](https://github.com/tacplus-dev/stratum/issues/62)). Part of kernel#70 (per-tenant sign-in settings), approved and in the first release's scope; hub, 2026-12-01, under Jody's "I think we need all of this. And we should do it in parallel".
+- Inherited (looper#264): Retire GitHub Actions here: planning-files.yml goes to the build pipeline (looper#18) (#75), the other half of tacplus-dev/looper#18, which is approved; its approval came with it (looper#342). The looper, 2026-12-02.
 
 ## Later
 - Per-tenant, in-memory Stratum, durability through the redo service (#2), after tacplus#163 and redo#1
