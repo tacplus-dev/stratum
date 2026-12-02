@@ -8,8 +8,17 @@ src: proto
 records: all
 # The server tests exercise the record plane over letsencrypt's record
 # (LetsEncryptCert): a test-time need, not the contract.
+# letsencrypt has no release tags, so it is fetched at its head; the services it
+# brings in (its depends, and theirs) are pinned here to lines still on the tacplus
+# line this repository pins, since the first entry for a name wins its version.
+# Unpinned, they float to their heads, and a head on a newer tacplus line stops
+# `just generate` (opa on 2.7, #69).
 test-depends:
   - letsencrypt
+  - kernel@0.2
+  - eventbus@0.2
+  - opa@0.3
+  - oauth@0.2
 header: |
   Copyright (c) 2026 Jody Scott
   SPDX-License-Identifier: Apache-2.0
