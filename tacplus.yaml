@@ -12,13 +12,15 @@ records: all
 # brings in (its depends, and theirs) are pinned here to lines still on the tacplus
 # line this repository pins, since the first entry for a name wins its version.
 # Unpinned, they float to their heads, and a head on a newer tacplus line stops
-# `just generate` (opa on 2.7, #69).
+# `just generate` (opa on 2.7, #69). A line can move its own floor in a patch too:
+# oauth's 0.2 moved to 2.7 in 0.2.1, so oauth stays on 0.1, still on 2.6 (#73);
+# kernel names it only as a client, and 0.2 only added fields to it.
 test-depends:
   - letsencrypt
   - kernel@0.2
   - eventbus@0.2
   - opa@0.3
-  - oauth@0.2
+  - oauth@0.1
 header: |
   Copyright (c) 2026 Jody Scott
   SPDX-License-Identifier: Apache-2.0
