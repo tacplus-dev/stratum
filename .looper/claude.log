@@ -1,0 +1,127 @@
+= init
+> Bash cd /var/lib/looper-cache/work/stratum/issues/73; git status; git log --oneline -5; git log --oneline -8 origin/main; /usr/local/bin/repo-looper --repo stratum --pr-text 74 | tail -40
+< On branch looper/stratum-73 Your branch is ahead of 'origin/main-green' by 3 commits.   (use "git push" to publish your local commits)  Changes not staged for commit:   (use "git add <file>..." to update what will be committed)   (use "git restore <file>..." to discard changes in working directory) ...
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/stratum/issues/73; git diff; grep -n '<<<<<<<\|>>>>>>>' STATE.md tacplus.lock; cat tacplus.lock | head -30; git show origin/main:tacplus.lock | head -30; git log --oneline origin/main-green -1
+< diff --git a/PROPOSALS.md b/PROPOSALS.md index 4cb4670..be969cb 100644 --- a/PROPOSALS.md +++ b/PROPOSALS.md @@ -252,6 +252,10 @@ the looper then marks it `promoted` or `declined` here with the date.    red again with no change here. letsencrypt should cut releases, so that stratum can name `letsenc...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/stratum/issues/73; git fetch -q origin --tags; git branch -r; git tag --sort=-v:refname | head; for t in v0.2.6 v0.2.7; do echo $t; git log --oneline -1 $t; git branch -r --contains $t; done; git show origin/main:release-lines.yaml 2>/dev/null; gh pr list --repo tacplus...
+<   origin/HEAD -> origin/main   origin/looper/claim-stratum-24   origin/looper/claim-stratum-29   origin/looper/claim-stratum-36   origin/looper/claim-stratum-45   origin/looper/claim-stratum-5   origin/looper/claim-stratum-57   origin/looper/claim-stratum-62   origin/looper/claim-stratum-71   origin...
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/stratum/issues/73; git ls-remote origin 'refs/heads/release/*'; git log --oneline 849057b..origin/main; git log --oneline v0.2.7..849057b; gh api repos/tacplus-dev/stratum/commits/a70ab34/status --jq '.state, (.statuses[]|.context+" "+.state)'
+< 93daa4216bf128a8eb96314d8f242583a0532c14	refs/heads/release/0.1 a70ab34 Merge pull request #68 from tacplus-dev/looper/mr-stratum-62 33d4f8f STATE.md: config push to slice owners on tacplus 2.8.1 (#62) 387bd50 Push a tenant's slices to their owners: tacplus 2.8.1 and config_push (#62) 849057b HISTOR...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/stratum/issues/73; grep -rn -i 'release/' README.md CONTRIBUTING.md docs 2>/dev/null | head -30; grep -n -i 'release/0.2\|0.2.8\|#73\|#74' PROPOSALS.md HISTORY.md | tail -20
+< README.md:32:- **Versions:** `vMAJOR.MINOR.PATCH` tags, annotated: on main for a minor, and on `release/MAJOR.MINOR` for a README.md:54:- **A tag without the workflow** (v0.1.0, or a patch on a `release/` branch cut before it): run the workflow from PROPOSALS.md:255:  A line pin doesn't hold either ...
+> Bash cd /var/lib/looper-cache/work/stratum/issues/73; sed -n 25,60p README.md; grep -n -i 'backport\|release branch\|release/' CONTRIBUTING.md justfile 2>/dev/null | head
+< Stratum is released by version, so fleets pin a release line (`X.Y`), not a commit (tacplus-dev/tacplus#180).  `release.yml` is not on main yet: a looper's token can push `.github/workflows/` only for an issue a member has labelled `looper:workflows` (tacplus-dev/looper#115), so the workflow waits o...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/stratum/issues/73; gh api repos/tacplus-dev/stratum/pulls/51 --jq '.base.sha, .merge_commit_sha, .merged_at, .body' | head -30; git branch -r --contains $(gh api repos/tacplus-dev/stratum/pulls/51 --jq .merge_commit_sha) 2>&1 | head -3
+< hint: if you need to wait for this pull request to be reviewed, merged, or closed before continuing, use this instead of polling:     gh event listen --resource https://github.com/tacplus-dev/stratum/pull/51 --event com.github.pull_request.review.submitted.v1,com.github.pull_request.state.changed.v1...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash /usr/local/bin/repo-looper --help 2>&1 | grep -i -B1 -A3 'build\|backport\|base' | head -60
+<   repo-looper --repo NAME --manage    the manager: lands the reports' queued branches on main in batches,                                       one build a batch (the merge train, looper#86), while the repository                                       has a report running or a land queued. Retired (l...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/stratum/issues/73; git log --oneline origin/main-green..origin/looper/stratum-73; git log --oneline -3 origin/looper/mr-stratum-73; git show --stat origin/looper/mr-stratum-73 | head; git diff 849057b origin/looper/mr-stratum-73 --stat
+< 38d59d4 looper: work in progress on #73 (the run's end) 774120b STATE.md: tacplus 2.6.18, oauth pinned to its 0.1 line (#73) a2662f5 Relock to tacplus 2.6.18; pin oauth to its 0.1 line (#73) 774120b STATE.md: tacplus 2.6.18, oauth pinned to its 0.1 line (#73) a2662f5 Relock to tacplus 2.6.18; pin oa...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+Resolving: main has moved to tacplus 2.8.1 (#62), which supersedes the 2.6.18 relock on main; the 2.6 fix belongs on the 0.2 line as a backport.
+> Bash cd /var/lib/looper-cache/work/stratum/issues/73; git checkout origin/main -- tacplus.lock STATE.md tacplus.yaml && git status --short && grep -n 'oauth' tacplus.yaml
+<  M PROPOSALS.md 21:  - oauth@0.2
+Now the PROPOSALS note, reworded for main on 2.8:
+> Edit /var/lib/looper-cache/work/stratum/issues/73/PROPOSALS.md
+< The file /var/lib/looper-cache/work/stratum/issues/73/PROPOSALS.md has been updated successfully.
+> Bash cd /var/lib/looper-cache/work/stratum/issues/73; git show origin/looper/stratum-73:tacplus.yaml | diff - <(git show v0.2.7:tacplus.yaml); git show a2662f5 --stat; gh api repos/tacplus-dev/stratum/commits/774120b/status --jq '.state, (.statuses[]|.context+" "+.state+" "+.description)'
+< 15,17c15 < # `just generate` (opa on 2.7, #69). A line can move its own floor in a patch too: < # oauth's 0.2 moved to 2.7 in 0.2.1, so oauth stays on 0.1, still on 2.6 (#73); < # kernel names it only as a client, and 0.2 only added fields to it. --- > # `just generate` (opa on 2.7, #69). 23c21 <   ...
+= thinking_tokens
+= thinking_tokens
+The trusted `looper/gates` status on 774120b is green (full gates). Checking that its base differs from v0.2.7 only in planning files, so that build covers the backport:
+> Bash cd /var/lib/looper-cache/work/stratum/issues/73; git diff v0.2.7 849057b --stat
+<  HISTORY.md | 5 +++++  1 file changed, 5 insertions(+)
+= thinking_tokens
+= thinking_tokens
+Now the backport: cut `release/0.2` at v0.2.7 (as #51 did at v0.2.1), and cherry-pick the fix without PROPOSALS.md onto a backport branch.
+> Bash cd /var/lib/looper-cache/work/stratum/issues/73; git worktree add -q /tmp/bp73 -b looper/stratum-73-backport-0.2 v0.2.7 && cd /tmp/bp73 && git cherry-pick -x --no-commit a2662f5 && git restore --staged --worktree PROPOSALS.md && git status --short && git -c core.editor=true commit -q -F - <<'EOF' Ba...
+< M  tacplus.lock M  tacplus.yaml e2bcae5 Backport #73 to 0.2: relock to tacplus 2.6.18; pin oauth to its 0.1 line 89409e6 Merge pull request #70 from tacplus-dev/looper/mr-stratum-69  tacplus.lock | 4 ++--  tacplus.yaml | 6 ++++--  2 files changed, 6 insertions(+), 4 deletions(-)  HISTORY.md   | 5 --...
+= thinking_tokens
+= thinking_tokens
+Its code tree equals 774120b's (only planning files differ). Pushing the line branch and the backport branch, then opening the backport PR:
+> Bash cd /tmp/bp73; git push -q origin 89409e6:refs/heads/release/0.2 && git push -q origin looper/stratum-73-backport-0.2 && gh pr list --repo tacplus-dev/stratum --base release/0.2 --search 'Backport of #73' --json number
+= task_started
+= task_notification
+= vcs_state_changed
+< remote:  remote: Create a pull request for 'release/0.2' on GitHub by visiting:         remote:      https://github.com/tacplus-dev/stratum/pull/new/release/0.2         remote:  remote:  remote: Create a pull request for 'looper/stratum-73-backport-0.2' on GitHub by visiting:         remote:      ht...
+> Bash cd /tmp/bp73; gh pr create --repo tacplus-dev/stratum --base release/0.2 --head looper/stratum-73-backport-0.2 --title "Backport #73 to 0.2: tacplus 2.6.18, oauth pinned to its 0.1 line (for v0.2.8)" --body "$(cat <<'EOF' Backport of #73 to release/0.2.  `release/0.2` is new: it is cut at `v0.2.7` (...
+<   - See `gh event listen --help` for other event types.   - Event subscriptions are in preview and may not be enabled for your account. Shell cwd was reset to /var/lib/looper-cache/work/stratum/issues/73
+= code_change_published
+> Bash gh pr list --repo tacplus-dev/stratum --base release/0.2 --json number,url,title 2>/dev/null
+< [{"number":77,"title":"Backport #73 to 0.2: tacplus 2.6.18, oauth pinned to its 0.1 line (for v0.2.8)","url":"https://github.com/tacplus-dev/stratum/pull/77"}]
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+Backport is #77. Now the main side: commit the PROPOSALS note, then a STATE.md commit of its own.
+> Bash cd /var/lib/looper-cache/work/stratum/issues/73; git add PROPOSALS.md && git commit -q -F - <<'EOF' PROPOSALS.md: a line pin can move its floor in a patch too (#73)  oauth's 0.2 line moved to tacplus 2.7 in patch 0.2.1, so the 2.6 line's gates went red with no change here. Main is on 2.8 since #62, ...
+< 4b5b78b PROPOSALS.md: a line pin can move its floor in a patch too (#73) a70ab34 Merge pull request #68 from tacplus-dev/looper/mr-stratum-62
+> Read /var/lib/looper-cache/work/stratum/issues/73/STATE.md
+< 1	# State: stratum 2	 3	Overwritten to stay current (loopers and agents). Last updated: 2026-12-02 by the looper (#62). 4	
+> Bash cd /var/lib/looper-cache/work/stratum/issues/73; python3 -I - <<'EOF' p='STATE.md'; s=open(p).read() a="Last updated: 2026-12-02 by the looper (#62)." b="Last updated: 2026-12-03 by the looper (#73)." c="the 0.2 line is v0.2.0 (#26) and its patches;" d="the 0.2 line is v0.2.0 (#26) and its patches, ...
+<  STATE.md | 6 +++---  1 file changed, 3 insertions(+), 3 deletions(-) d8ffea6 STATE.md: the 0.2 line moves to release/0.2, tacplus 2.6.18 there (#73) 4b5b78b PROPOSALS.md: a line pin can move its floor in a patch too (#73) a70ab34 Merge pull request #68 from tacplus-dev/looper/mr-stratum-62
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+Now `--land`, detached:
+> Bash cd /var/lib/looper-cache/work/stratum/issues/73; git worktree remove /tmp/bp73; nohup /usr/local/bin/repo-looper --repo stratum --issue 73 --land > /tmp/land73.log 2>&1 & echo $!
+< 2980387
+> Bash sleep 60; grep -v '^hint\|^  -\|^    gh' /tmp/land73.log | tail -20
+< <tool_use_error>Blocked: sleep 60 followed by: grep -v '^hint\|^  -\|^    gh' /tmp/land73.log tail -20. To wait for a condition, use Monitor with an until-loop (e.g. `until <check>; do sleep 2; done`). To wait for a command you started, use run_in_background: true. Do not chain shorter sleeps to wor...
+> Bash timeout 600 bash -c 'while kill -0 2980387 2>/dev/null && ! grep -q "verdict\|slot\|conflict" /tmp/land73.log; do sleep 10; done'; grep -v '^hint\|^  -\|^    gh' /tmp/land73.log | tail -20
+= task_started
+= background_tasks_changed
+= task_updated
+= task_updated
+= task_notification
+= background_tasks_changed
+< [2026-12-03T03:41:24Z] the gates full (no gates.yaml) on your commits rebased onto main-green 849057b, the last main the rolling check found green: a local build on this looper VM before the merge request opens (looper#250)
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/stratum/issues/73; git log --oneline -4 --all --since='10 minutes ago'; git status | head -3
+< 475be5d looper-claim looper-vm-tacplus-dev-dp8b/20261203T033906Z-issue-73 until 1796270664 3f24c47 looper-claim looper-vm-tacplus-dev-dp8b/20261203T033906Z-issue-73 until 1796270360 On branch looper/stratum-73 Your branch is ahead of 'origin/main-green' by 5 commits.   (use "git push" to publish you...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+Build running. Polling for its verdict:
+> Bash timeout 590 bash -c 'while kill -0 2980387 2>/dev/null; do sleep 15; done'; grep -v '^hint\|^  -\|^    gh' /tmp/land73.log | tail -8
+= task_started
+= task_notification
+< [2026-12-03T03:41:24Z] the gates full (no gates.yaml) on your commits rebased onto main-green 849057b, the last main the rolling check found green: a local build on this looper VM before the merge request opens (looper#250)
+You've hit your weekly limit · resets Dec 6, 3am (UTC)
+= success: You've hit your weekly limit · resets Dec 6, 3am (UTC)
+= usage: {"claude-opus-5-5":{"inputTokens":46,"outputTokens":10863,"cacheReadInputTokens":1130862,"cacheCreationInputTokens":46191,"webSearchRequests":0,"costUSD":0.8131444,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":4921,"canonicalModel":"claude-opus-5-5","provider":"firstParty","costBasis":"list"}}
