@@ -27,7 +27,10 @@ import io.grpc.MethodDescriptor;
 import io.grpc.Server;
 import io.grpc.stub.StreamObserver;
 
+import com.github.tacplusdev.stratum.model.chassis.key.ImmutableKey;
+import com.github.tacplusdev.stratum.model.chassis.key.KeyHelpers;
 import com.github.tacplusdev.stratum.model.chassis.serviceconnection.RouteTenant;
+import com.github.tacplusdev.stratum.model.chassis.token.TokenWrapper;
 import com.github.tacplusdev.stratum.model.s2sm.internal.grpc.clients.sys.redolog.RedoGrpcClient;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoGrpc;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoAck;
@@ -42,8 +45,9 @@ import com.github.tacplusdev.stratum.model.types.sys.spec.Spec.Durability;
 /**
  * GrpcRedoLog through the generated client, against a fake redo on loopback:
  * the redo is a {@code /system} service (tacplus-dev/tacplus#258, #54), so
- * neither the append nor the replay names a tenant, in its message or as the
- * call's route tenant.
+ * neither the append nor the replay is routed to a tenant. Their messages have
+ * no tenant to name: tacplus 2.7 reserves the field (#57); the redo reads the
+ * tenant off the caller's identity.
  */
 class GrpcRedoLogTest {
 
@@ -106,7 +110,35 @@ class GrpcRedoLogTest {
                 .start();
         channel = Grpc.newChannelBuilder("127.0.0.1:" + server.getPort(), InsecureChannelCredentials.create())
                 .build();
-        log = new GrpcRedoLog(new RedoGrpcClient(ClientInterceptors.intercept(channel, recorder), () -> "token"));
+        log = new GrpcRedoLog(new RedoGrpcClient(ClientInterceptors.intercept(channel, recorder), GrpcRedoLogTest::token));
+    }
+
+    /**
+     * A caller token that parses: since tacplus 2.7 the generated client opens
+     * each stream as a rotating one (tacplus#322) and reads its token's exp; the
+     * fake redo has no rotating sibling, so the client falls back to the plain
+     * method.
+     */
+    static String token() {
+        TokenWrapper tok = TokenWrapper.create()
+                .setIssuer("kernel")
+                .setSubType("service")
+                .setSubject("stratum")
+                .setNamespace("/tenants/tenanta1")
+                .setExpiration(System.currentTimeMillis() / 1000 + 300);
+        try {
+            tok.sign(ImmutableKey.from(KeyHelpers.newEd25519Key()));
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+        return tok.getBase64();
+    }
+
+    /** The calls the redo's own methods were made as: every one routed to no tenant. */
+    void assertRoutedToNoTenant(String method) {
+        assertTrue(recorder.routes.contains(method + ":"), "the call reached the redo: " + recorder.routes);
+        assertTrue(recorder.routes.stream().allMatch(r -> r.endsWith(":")),
+                "a /system call is routed to no tenant: " + recorder.routes);
     }
 
     @AfterEach
@@ -126,8 +158,7 @@ class GrpcRedoLogTest {
                 .build()).get(5, TimeUnit.SECONDS);
 
         assertEquals(1, redo.appends.size());
-        assertEquals("", redo.appends.get(0).getTenant(), "the redo reads the tenant off the caller's identity");
-        assertEquals(List.of("Append:"), recorder.routes, "a /system call is routed to no tenant");
+        assertRoutedToNoTenant("Append");
     }
 
     @Test
@@ -137,7 +168,6 @@ class GrpcRedoLogTest {
 
         assertEquals(1, entries.size());
         assertEquals(List.of(RedoReplayRequest.getDefaultInstance()), redo.replays);
-        assertTrue(redo.replays.get(0).getTenant().isEmpty());
-        assertEquals(List.of("Replay:"), recorder.routes, "a /system call is routed to no tenant");
+        assertRoutedToNoTenant("Replay");
     }
 }

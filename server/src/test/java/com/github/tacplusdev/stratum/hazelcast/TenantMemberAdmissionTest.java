@@ -8,7 +8,6 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.math.BigInteger;
@@ -28,7 +27,9 @@ import java.util.Base64;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
@@ -39,6 +40,18 @@ import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManagerFactory;
+
+import com.google.protobuf.ByteString;
+import io.grpc.CallOptions;
+import io.grpc.ClientCall;
+import io.grpc.ManagedChannel;
+import io.grpc.Metadata;
+import io.grpc.Status;
+import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
+import io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder;
+import io.grpc.netty.shaded.io.netty.handler.ssl.SslProvider;
+import io.grpc.netty.shaded.io.netty.handler.ssl.util.InsecureTrustManagerFactory;
 
 import org.bouncycastle.asn1.x500.X500Name;
 import org.bouncycastle.asn1.x509.BasicConstraints;
@@ -66,6 +79,7 @@ import com.github.tacplusdev.stratum.model.chassis.token.TokenWrapper;
 import com.github.tacplusdev.stratum.model.types.generated.tenant_config.TenantConfigOuterClass.TenantConfig;
 import com.github.tacplusdev.stratum.model.types.services.kernel.Kernel;
 import com.github.tacplusdev.stratum.model.types.services.stratum.Stratum;
+import com.github.tacplusdev.stratum.model.types.sys.memberport.Memberport.MemberChunk;
 import com.github.tacplusdev.stratum.model.types.sys.jwk.JwkOuterClass;
 import com.github.tacplusdev.stratum.model.types.sys.key.KeyOuterClass;
 
@@ -89,6 +103,8 @@ class TenantMemberAdmissionTest {
     static final String AUD = MemberPort.audienceFor(SVC);
     static final String A = "tenanta1";
     static final String B = "tenantb1";
+    /** The metadata a tunnel stream opens with: {@code Bearer <member token>}. */
+    static final Metadata.Key<String> AUTHORIZATION = Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
 
     Fleet fleet;
     final List<AutoCloseable> closers = new ArrayList<>();
@@ -191,29 +207,28 @@ class TenantMemberAdmissionTest {
 
     /**
      * Inbound: a peer with no token, another tenant's token, an expired token, or
-     * Hazelcast's own bytes in the clear, is dropped, and the member port never even
-     * dials the target behind it.
+     * Hazelcast's own bytes in the clear, is refused, and the member port never even
+     * dials the target behind it. Since tacplus 2.7 the member port is a gRPC
+     * tunnel (tacplus-dev/tacplus#321): a stream opens with its token in the
+     * {@code authorization} metadata and is refused with a status.
      */
     @Test
     void aMemberWithNoTokenOrAnotherTenantsTokenIsRefused() throws Exception {
         try (CountingTarget target = new CountingTarget()) {
             MemberPort port = memberPort(A);
             InetSocketAddress listen = port.listen(loopback0(), target.address());
+            ManagedChannel channel = tunnelChannel(listen);
 
-            byte[][] openings = {
-                frame(MemberPort.FRAME_DATA, "HZC".getBytes(StandardCharsets.US_ASCII)),
-                frame(MemberPort.FRAME_AUTH, fleet.mint(B, 300).getBytes(StandardCharsets.UTF_8)),
-                frame(MemberPort.FRAME_AUTH, fleet.mint(A, -5).getBytes(StandardCharsets.UTF_8)),
-            };
-            for (byte[] opening : openings) {
-                try (SSLSocket s = tlsClient(listen)) {
-                    s.getOutputStream().write(opening);
-                    s.getOutputStream().write(frame(MemberPort.FRAME_DATA, "HZC".getBytes(StandardCharsets.US_ASCII)));
-                    s.getOutputStream().flush();
-                    assertTrue(dropped(s, 5_000), "the member port kept a peer it must refuse");
-                } catch (IOException droppedWhileWriting) {
-                    // Dropped before the write finished: as good.
-                }
+            assertOpenRefused(channel, null, Status.Code.UNAUTHENTICATED, "no token");
+            assertOpenRefused(channel, fleet.mint(A, -10), Status.Code.UNAUTHENTICATED, "an expired token");
+            assertOpenRefused(channel, fleet.mint(B, 300), Status.Code.PERMISSION_DENIED, "another tenant's token");
+            try (SSLSocket s = tlsClient(listen)) {
+                // The #212 framing (ALPN tacplus-member/1): an AUTH frame of A's own token.
+                s.getOutputStream().write(new byte[] {1, 0, 0, 0, 1, 0});
+                s.getOutputStream().flush();
+                assertTrue(dropped(s, 5_000), "a peer speaking the pre-2.7 framing is dropped");
+            } catch (IOException refusedInTheHandshake) {
+                // No ALPN in common: as good.
             }
             try (Socket plain = new Socket()) {
                 plain.connect(listen, 5_000);
@@ -223,6 +238,27 @@ class TenantMemberAdmissionTest {
             }
             assertEquals(0, target.accepted.get(), "nothing may reach Hazelcast before a valid token");
         }
+    }
+
+    /** Opens a tunnel stream with {@code token} (none when null), sends a chunk, and asserts its refusal. */
+    static void assertOpenRefused(ManagedChannel channel, String token, Status.Code code, String what) throws Exception {
+        CompletableFuture<Status> closed = new CompletableFuture<>();
+        ClientCall<MemberChunk, MemberChunk> call = channel.newCall(MemberPort.OPEN_METHOD, CallOptions.DEFAULT);
+        Metadata md = new Metadata();
+        if (token != null) {
+            md.put(AUTHORIZATION, "Bearer " + token);
+        }
+        call.start(new ClientCall.Listener<>() {
+            @Override
+            public void onClose(Status status, Metadata trailers) {
+                closed.complete(status);
+            }
+        }, md);
+        call.request(16);
+        call.sendMessage(MemberChunk.getDefaultInstance());
+        call.sendMessage(MemberChunk.newBuilder()
+                .setPayload(ByteString.copyFrom("HZC", StandardCharsets.US_ASCII)).build());
+        assertEquals(code, closed.get(5, TimeUnit.SECONDS).getCode(), what);
     }
 
     /**
@@ -442,8 +478,9 @@ class TenantMemberAdmissionTest {
 
     /**
      * A remote "member port" that is not one: TLS with {@code leaf} (another
-     * tenant's certificate) and the member ALPN, or plain TCP when {@code tls} is
-     * false. It records the application bytes it receives.
+     * tenant's certificate) and gRPC's ALPN, so the certificate is all the member
+     * can refuse it for, or plain TCP when {@code tls} is false. It records the
+     * application bytes it receives.
      */
     static final class FakeMemberPort implements AutoCloseable {
         final ServerSocket socket;
@@ -461,7 +498,7 @@ class TenantMemberAdmissionTest {
                 ctx.init(kmf.getKeyManagers(), null, null);
                 SSLServerSocket s = (SSLServerSocket) ctx.getServerSocketFactory().createServerSocket();
                 SSLParameters p = s.getSSLParameters();
-                p.setApplicationProtocols(new String[] {MemberPort.ALPN});
+                p.setApplicationProtocols(new String[] {"h2"});
                 s.setSSLParameters(p);
                 socket = s;
             } else {
@@ -510,7 +547,7 @@ class TenantMemberAdmissionTest {
         return c;
     }
 
-    /** A TLS client of a member port that trusts the fleet CA and presents no token yet. */
+    /** A TLS client of a member port that trusts the fleet CA and offers the pre-2.7 member ALPN. */
     SSLSocket tlsClient(InetSocketAddress addr) throws Exception {
         KeyStore ts = KeyStore.getInstance(KeyStore.getDefaultType());
         ts.load(null, null);
@@ -521,21 +558,25 @@ class TenantMemberAdmissionTest {
         ctx.init(null, tmf.getTrustManagers(), null);
         SSLSocket s = (SSLSocket) ctx.getSocketFactory().createSocket();
         SSLParameters p = s.getSSLParameters();
-        p.setApplicationProtocols(new String[] {MemberPort.ALPN});
+        p.setApplicationProtocols(new String[] {"tacplus-member/1"});
         s.setSSLParameters(p);
         s.connect(addr, 5_000);
         s.startHandshake();
         return s;
     }
 
-    /** One member-port frame: a type byte, a 4-byte big-endian length, the payload. */
-    static byte[] frame(int type, byte[] payload) throws IOException {
-        ByteArrayOutputStream b = new ByteArrayOutputStream();
-        DataOutputStream out = new DataOutputStream(b);
-        out.writeByte(type);
-        out.writeInt(payload.length);
-        out.write(payload);
-        return b.toByteArray();
+    /**
+     * A gRPC channel to a member port's tunnel that skips the checks of the
+     * receiver (its certificate names a SPIFFE ID, not this address): what a peer
+     * that is not a generated member port can open.
+     */
+    ManagedChannel tunnelChannel(InetSocketAddress addr) throws Exception {
+        ManagedChannel ch = NettyChannelBuilder.forAddress(addr)
+                .sslContext(GrpcSslContexts.configure(SslContextBuilder.forClient(), SslProvider.JDK)
+                        .trustManager(InsecureTrustManagerFactory.INSTANCE).build())
+                .build();
+        closers.add(ch::shutdownNow);
+        return ch;
     }
 
     /** True once the peer ends the connection within {@code timeoutMillis}. */

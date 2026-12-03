@@ -231,6 +231,9 @@ the looper then marks it `promoted` or `declined` here with the date.
   move or except here. Either looper-scan should treat `ci/trivy.sh` as a CI tool script (it isn't `ci/tools.sh`),
   or stratum should install trivy through a `ci/tools.sh`. Then the next trivy release gets moved, and an advisory
   still open gets an exception that expires. It needs a looper decision, so it isn't filed as a stratum bug.
+- **Floor to tacplus 2.8** (2026-12-01, #57): #57 moved the floor to 2.7 (pin 2.7.4, the 2.7 patch with tacplus#1072's SpotBugs fix), as it asked, but v2.8.0
+  was released 2026-12-01 (2.8.1 on 2026-12-02, `build:2.8.1` published), so the floor is one line behind again. The
+  nightly scan should find it (its item 4) and file the same mechanical move; #29 needs only 2.7's field 200.
 - **Builds still float on letsencrypt's head** (2026-12-02, #69): #69 pins kernel, eventbus, opa and oauth
   in `test-depends` to their newest lines on tacplus 2.6, because opa's head moved to 2.7 and stopped every
   `just generate`. letsencrypt, the test fixture that brings them in, has no release tags, so it is still
