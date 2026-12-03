@@ -1,0 +1,113 @@
+= init
+> Bash /usr/local/bin/repo-looper --repo stratum --issue-text 24 | tail -30; git status --short; git log --oneline -5; git diff --name-only --diff-filter=U; grep -n '<<<<<<<\|>>>>>>>\|=======' README.md tacplus.lock
+= task_started
+= task_notification
+<   - Every replay rebuilds the index from the log. A new sequencer therefore has every indexed record before it answers, and a member that stops being the sequencer drops its index.   - `RecordStore` gets a small `Tier` hook for all of this: write conditions, point reads, deletes and replay. - **Quer...
+> Bash sed -n 1,30p README.md; cat tacplus.lock; git diff HEAD --stat; git diff HEAD -- pom.xml
+< # stratum  Stratum is the platform's record store: one per tenant, it holds that tenant's tacplus-declared records (`option (spec.record)`) in memory, serves the generated record plane over them (writes, Get, queries, Watch), and makes every write durable through the redo service before applying it....
+= thinking_tokens
+= thinking_tokens
+> Bash python3 - <<'EOF' import re s=open('README.md').read() s=re.sub(r'<<<<<<< HEAD\n(.*?)=======\n>>>>>>> origin/main\n', r'\1', s, flags=re.S) open('README.md','w').write(s) s=open('tacplus.lock').read() s=re.sub(r'<<<<<<< HEAD\n.*?=======\n(.*?)>>>>>>> origin/main\n', r'\1', s, flags=re.S) open('tacpl...
+< diff --git a/README.md b/README.md index f7fd7e3..7a4a612 100644 --- a/README.md +++ b/README.md @@ -9,6 +9,10 @@ It also holds the tenant's settings that `/system` services keep in memory only,  owners: the kernel's sign-in settings are `configpush.TenantSliceRecord` field 1, value a binary  `crede...
+= thinking_tokens
+= thinking_tokens
+> Bash ls .git/MERGE_HEAD 2>&1; git diff HEAD -- proto server design.md PROPOSALS.md; cat proto/vservices/accountingrecord.proto
+< <persisted-output> Output too large (37.9KB). Full output saved to: /var/lib/looper-cache/work/stratum/homes/looper-24/.claude/projects/-var-lib-looper-cache-work-stratum-issues-24/f6c7f8ca-5fca-4e59-a8a4-6da50b17381a/tool-results/b0py09m6r.txt  Preview (first 2KB): ls: cannot access '.git/MERGE_HEA...
+= thinking_tokens
+= thinking_tokens
+> Bash git diff HEAD -- PROPOSALS.md design.md proto
+< diff --git a/PROPOSALS.md b/PROPOSALS.md index 4cb4670..22a1f17 100644 --- a/PROPOSALS.md +++ b/PROPOSALS.md @@ -252,6 +252,40 @@ the looper then marks it `promoted` or `declined` here with the date.    red again with no change here. letsencrypt should cut releases, so that stratum can name `letsenc...
+= thinking_tokens
+= thinking_tokens
+I resolved the two merge conflicts (README keeps the accounting paragraph, tacplus.lock takes main's 2.8.1). Now I'm reviewing the carried-over code before building.
+> Bash git show HEAD:PROPOSALS.md | grep -n "pushed config slices\|snapshot's revision"; git show HEAD:STATE.md | head -40
+< 234:- **Who may write a tenant's pushed config slices** (2026-12-01, #62): `configpush.TenantSliceRecord` rides the 241:- **A watch snapshot's revision after a replay** (2026-12-01, #62): `Watch<T>Changes` answers its snapshot at # State: stratum  Overwritten to stay current (loopers and agents). La...
+= thinking_tokens
+= thinking_tokens
+> Bash grep -n "pushed config slices\|snapshot's revision\|^## " PROPOSALS.md
+< 6:## Open 234:- **Who may write a tenant's pushed config slices** (2026-12-01, #62): `configpush.TenantSliceRecord` rides the 241:- **A watch snapshot's revision after a replay** (2026-12-01, #62): `Watch<T>Changes` answers its snapshot at 255:- **Who may write a tenant's pushed config slices** (202...
+> Bash sed -i '255,268d' PROPOSALS.md && git diff HEAD -- PROPOSALS.md | head -20
+< diff --git a/PROPOSALS.md b/PROPOSALS.md index 4cb4670..3938f16 100644 --- a/PROPOSALS.md +++ b/PROPOSALS.md @@ -252,6 +252,26 @@ the looper then marks it `promoted` or `declined` here with the date.    red again with no change here. letsencrypt should cut releases, so that stratum can name `letsenc...
+Now the Java code and the record proto.
+> Bash cat proto/vservices/accountingrecord.proto; ls proto/vservices; git diff HEAD -- server
+< // The accounting record: one per accounted call, stored in the caller's own // tenant's Stratum (the system's in the system Stratum), stratum#24. // // Accounting (tacplus#273) says who called what and what became of it: the // method, the gRPC code, the typed outcome and reason, the caller's verif...
+> Bash cat server/src/main/java/com/github/tacplusdev/stratum/store/Tier.java server/src/main/java/com/github/tacplusdev/stratum/store/AccountingTier.java server/src/main/java/com/github/tacplusdev/stratum/store/AccountingIndex.java
+< <persisted-output> Output too large (33.2KB). Full output saved to: /var/lib/looper-cache/work/stratum/homes/looper-24/.claude/projects/-var-lib-looper-cache-work-stratum-issues-24/f6c7f8ca-5fca-4e59-a8a4-6da50b17381a/tool-results/bsfpdroht.txt  Preview (first 2KB): // Copyright (c) 2026 Jody Scott ...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+The rest is large; the fastest check is the build. Committing and starting it detached, then reading the code while it runs.
+> Bash git add -A && git commit -q -F - <<'EOF' Accounting store: hot in memory, then an in-memory Lucene index, retained, queryable (#24)  Jody chose to build this within decisions/stratum-per-tenant-2026-10-25.md (option B): accounting is an ordinary record of the tenant's own Stratum, accountingrecord.A...
+< 66ed06d Accounting store: hot in memory, then an in-memory Lucene index, retained, queryable (#24) 3566382
+> Read /var/lib/looper-cache/work/stratum/issues/24/server/src/main/java/com/github/tacplusdev/stratum/store/AccountingTier.java
+< 1	// Copyright (c) 2026 Jody Scott 2	// SPDX-License-Identifier: Apache-2.0 3	package com.github.tacplusdev.stratum.store; 4	 5	import java.io.Serializable; 6	import java.nio.charset.StandardCharsets; 7	import java.util.ArrayList; 8	import java.util.Base64; 9	import java.util.Comparator; 10	import j...
+= thinking_tokens
+= thinking_tokens
+> Bash grep -rn "trace_id\|getTraceId" proto server/src/main --include=*.proto --include=*.java | head -20; grep -n "hazelcast()\|inSync()\|requireReadable\|class Stored\|record Stored\|SEQUENCER_EXECUTOR\|class SequencerCall\|record Reply\|class Reply\|compareUtf8\|static String mapKey\|byName\|keyOf\|dur...
+< server/src/main/java/com/github/tacplusdev/stratum/store/AccountingTier.java:97:    /** {@code onSequencerWork} is handed the trace_id of each query this member answers as the sequencer. */ server/src/main/java/com/github/tacplusdev/stratum/store/AccountingTier.java:304:     * member forwards the re...
+= thinking_tokens
+= thinking_tokens
+> Bash cat /tmp/b24-1.log
+< [2026-12-03T03:15:10Z] checkpoint of #24 (a build) pushed to looper/stratum-24:  17 files changed, 2189 insertions(+), 26 deletions(-) [2026-12-03T03:15:10Z] build requested: stratum 66ed06d, the gates full (no gates.yaml) the local build of stratum 66ed06d, the gates full on base a70ab34, in the bu...
+= thinking_tokens
+= thinking_tokens
+> Bash /usr/local/bin/looper-trace check 2>&1 | tail -20; tail -5 /var/lib/looper-cache/work/stratum/runs/20261203T031342Z-issue-24/builds/20261203T031510Z-332929016.log
+< looper-trace: /var/lib/looper-cache/work/stratum/issues/24 not checked: 53 Java files: read their handlers yourself verdict: pass (0 handlers, 0 findings) local build of stratum 66ed06d, the gates full on base a70ab34, in ghcr.io/tacplus-dev/tacplus/build:2.8.1@sha256:1de1cfdf7d02d44509bcb6ae48668ec...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+The build is queued behind 11 repositories. Meanwhile I'll review the rest of the code by hand for compile errors against the generated names.
+> Bash cat server/src/main/java/com/github/tacplusdev/stratum/store/AccountingIndex.java; sed -n 750,800p server/src/main/java/com/github/tacplusdev/stratum/store/RecordStore.java; sed -n 890,960p server/src/main/java/com/github/tacplusdev/stratum/store/RecordStore.java
+< // Copyright (c) 2026 Jody Scott // SPDX-License-Identifier: Apache-2.0 package com.github.tacplusdev.stratum.store;  import java.io.IOException; import java.io.Serializable; import java.io.UncheckedIOException; import java.util.ArrayList; import java.util.List;  import org.apache.lucene.document.Do...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/stratum/issues/24/server/src/main/java/com/github/tacplusdev/stratum && grep -n "static WriteOp delete\|WriteOp(" store/WriteOp.java; grep -n "boolean inSync\|private.*inSync\|String revisionKey\|IMap<String, Message> map(\|EntryId(String" store/*.java; grep -n -i "seri...
+< 32:    private WriteOp(Kind kind, RecordType type, RedoKey key, Message item, String namespace, 45:        return new WriteOp(Kind.PUT, type, type.keyOf(item), item, type.namespaceOf(item), null, null, durability); 49:        return new WriteOp(Kind.INSERT_IF_ABSENT, type, type.keyOf(item), item, ty...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+The code is consistent with the store's internals as far as I can check by hand. I'll wait for the build now.
+> ToolSearch {"query":"select:Monitor","max_results":1}
+< 
+> Bash until ! kill -0 3566382 2>/dev/null; do sleep 30; done; tail -5 /tmp/b24-1.log
+= background_tasks_changed
+= task_started
+< Command running in background with ID: bqz6o6zct. Output is being written to: /var/lib/looper-cache/work/stratum/homes/looper-24/tmp/claude-61010/-var-lib-looper-cache-work-stratum-issues-24/f6c7f8ca-5fca-4e59-a8a4-6da50b17381a/tasks/bqz6o6zct.output. You will be notified when it completes. To check...
+> Bash cd /var/lib/looper-cache/work/stratum/issues/24 && /usr/local/bin/repo-looper --repo stratum --issue 24 --checkpoint "Merged main (tacplus 2.8.1, #62 landed), conflicts resolved, duplicate #62 PROPOSALS entries dropped, committed 66ed06d; first build queued. Left: build green, fix, --land." 2>&1 | t...
+= task_started
+= task_notification
+< [2026-12-03T03:15:49Z] checkpoint of #24 (a step) pushed to looper/stratum-24:  17 files changed, 2227 insertions(+), 26 deletions(-)
+> Bash wc -l server/src/test/java/com/github/tacplusdev/stratum/AccountingIsolationE2ETest.java server/src/test/java/com/github/tacplusdev/stratum/store/AccountingTierTest.java; sed -n 1,140p server/src/test/java/com/github/tacplusdev/stratum/AccountingIsolationE2ETest.java
+<   211 server/src/test/java/com/github/tacplusdev/stratum/AccountingIsolationE2ETest.java   324 server/src/test/java/com/github/tacplusdev/stratum/store/AccountingTierTest.java   535 total // Copyright (c) 2026 Jody Scott // SPDX-License-Identifier: Apache-2.0 package com.github.tacplusdev.stratum;  ...
+= thinking_tokens
+= thinking_tokens
+Waiting for the build's result (queued behind other repositories).
+> Bash tail -3 /var/lib/looper-cache/work/stratum/runs/20261203T031342Z-issue-24/builds/20261203T031510Z-332929016.log
+< waiting for a build slot: all 2 of this looper VM's (LOOPER_VM_BUILDS) are taken: onscreen#1 7b7112d, llmproxy#1 2b71df9 in the queue: 11 repositories ahead of it (onscreen, llmproxy, operator, looper, fleet-seatrials, kernel, tenantecho, redo, cloud, messaging, eventbus) in the queue: 11 repositori...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Monitor while kill -0 3566382 2>/dev/null; do sleep 20; done; echo "build exited"; tail -4 /tmp/b24-1.log
+= permission_denied
+< This Bash command contains multiple operations. The following parts require approval: kill -0 3566382, tail -4 /tmp/b24-1.log
+= thinking_tokens
+= thinking_tokens
+> Monitor tail -n 0 -f /tmp/b24-1.log
+= permission_denied
+< tail in '/tmp/b24-1.log' was blocked. For security, Claude Code may only read the end of files from the allowed working directories for this session: '/var/lib/looper-cache/work/stratum/issues/24'.
+= thinking_tokens
+= thinking_tokens
+The build is still waiting for a slot, with 11 repositories ahead of it. A background watcher will wake me when it finishes; then I'll fix whatever it reports and land.
+= success: The build is still waiting for a slot, with 11 repositories ahead of it. A background watcher will wake me when it finishes; then I'll fix whatever it reports and land.
+= usage: {"claude-opus-5-5":{"inputTokens":48,"outputTokens":6665,"cacheReadInputTokens":1483736,"cacheCreationInputTokens":76901,"webSearchRequests":0,"costUSD":1.0454471999999997,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":2407,"canonicalModel":"claude-opus-5-5","provider":"firstParty","costBasis":"list"}}
+= task_updated
+= task_notification
+= background_tasks_changed
+= init
+You've hit your weekly limit · resets Dec 6, 3am (UTC)
+= success: You've hit your weekly limit · resets Dec 6, 3am (UTC)
+= usage: {"claude-opus-5-5":{"inputTokens":48,"outputTokens":6665,"cacheReadInputTokens":1483736,"cacheCreationInputTokens":76901,"webSearchRequests":0,"costUSD":1.0454471999999997,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":2407,"canonicalModel":"claude-opus-5-5","provider":"firstParty","costBasis":"list"}}
