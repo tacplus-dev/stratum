@@ -3,6 +3,7 @@
 package com.github.tacplusdev.stratum.store;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
@@ -27,7 +28,11 @@ import io.grpc.MethodDescriptor;
 import io.grpc.Server;
 import io.grpc.stub.StreamObserver;
 
+import com.github.tacplusdev.stratum.model.chassis.key.ImmutableKey;
+import com.github.tacplusdev.stratum.model.chassis.key.KeyHelpers;
+import com.github.tacplusdev.stratum.model.chassis.rotation.StreamRotation;
 import com.github.tacplusdev.stratum.model.chassis.serviceconnection.RouteTenant;
+import com.github.tacplusdev.stratum.model.chassis.token.TokenWrapper;
 import com.github.tacplusdev.stratum.model.s2sm.internal.grpc.clients.sys.redolog.RedoGrpcClient;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoGrpc;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoAck;
@@ -43,7 +48,7 @@ import com.github.tacplusdev.stratum.model.types.sys.spec.Spec.Durability;
  * GrpcRedoLog through the generated client, against a fake redo on loopback:
  * the redo is a {@code /system} service (tacplus-dev/tacplus#258, #54), so
  * neither the append nor the replay names a tenant, in its message or as the
- * call's route tenant.
+ * call's route tenant; each carries the trace_id it is given (stratum#29).
  */
 class GrpcRedoLogTest {
 
@@ -92,6 +97,16 @@ class GrpcRedoLogTest {
         }
     }
 
+    private static final ImmutableKey SIGNER = signer();
+
+    private static ImmutableKey signer() {
+        try {
+            return ImmutableKey.from(KeyHelpers.newEd25519Key());
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     private final FakeRedo redo = new FakeRedo();
     private final RouteRecorder recorder = new RouteRecorder();
     private Server server;
@@ -102,11 +117,14 @@ class GrpcRedoLogTest {
     void start() throws Exception {
         server = Grpc.newServerBuilderForPort(0, InsecureServerCredentials.create())
                 .addService(redo)
+                // The rotating sibling a 2.7+ redo serves its streams on (tacplus#322): the
+                // generated client opens Append and Replay there.
+                .addService(StreamRotation.serve(redo.bindService(), (method, first, rotation) -> null))
                 .build()
                 .start();
         channel = Grpc.newChannelBuilder("127.0.0.1:" + server.getPort(), InsecureChannelCredentials.create())
                 .build();
-        log = new GrpcRedoLog(new RedoGrpcClient(ClientInterceptors.intercept(channel, recorder), () -> "token"));
+        log = new GrpcRedoLog(new RedoGrpcClient(ClientInterceptors.intercept(channel, recorder), GrpcRedoLogTest::token));
     }
 
     @AfterEach
@@ -116,6 +134,25 @@ class GrpcRedoLogTest {
         server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
     }
 
+    /** A /system call is routed to no tenant, on each leg of its stream. */
+    private void assertRoutedToNoTenant(String method) {
+        assertFalse(recorder.routes.isEmpty());
+        assertTrue(recorder.routes.stream().allMatch((method + ":")::equals),
+                "a /system call is routed to no tenant: " + recorder.routes);
+    }
+
+    /** A service token the rotating client can read its expiry from; the fake redo checks none. */
+    private static String token() {
+        TokenWrapper tok = TokenWrapper.create()
+                .setIssuer("kernel")
+                .setSubType("service")
+                .setSubject("stratum")
+                .setNamespace("/tenants/acme0001")
+                .setExpiration(System.currentTimeMillis() / 1000 + 300);
+        tok.sign(SIGNER);
+        return tok.getBase64();
+    }
+
     @Test
     void appendNamesNoTenant() throws Exception {
         log.append(RedoAppend.newBuilder()
@@ -123,21 +160,25 @@ class GrpcRedoLogTest {
                 .addChanges(RedoChange.newBuilder().setRecordType("t")
                         .setKey(RedoKey.newBuilder().setStringKey("k")).setOp(RedoOp.REDO_OP_PUT))
                 .setDurability(Durability.DURABILITY_LOCAL)
+                .setTraceId("t-1")
                 .build()).get(5, TimeUnit.SECONDS);
 
         assertEquals(1, redo.appends.size());
-        assertEquals("", redo.appends.get(0).getTenant(), "the redo reads the tenant off the caller's identity");
-        assertEquals(List.of("Append:"), recorder.routes, "a /system call is routed to no tenant");
+        assertFalse(redo.appends.get(0).getUnknownFields().hasField(1),
+                "the redo reads the tenant off the caller's identity: field 1 is reserved");
+        assertEquals("t-1", redo.appends.get(0).getTraceId(), "the append carries its write's trace_id");
+        assertRoutedToNoTenant("Append");
     }
 
     @Test
     void replayNamesNoTenant() {
         List<RedoReplayEntry> entries = new ArrayList<>();
-        log.replay(entries::add);
+        log.replay("t-1", entries::add);
 
         assertEquals(1, entries.size());
-        assertEquals(List.of(RedoReplayRequest.getDefaultInstance()), redo.replays);
-        assertTrue(redo.replays.get(0).getTenant().isEmpty());
-        assertEquals(List.of("Replay:"), recorder.routes, "a /system call is routed to no tenant");
+        assertEquals(List.of(RedoReplayRequest.newBuilder().setTraceId("t-1").build()), redo.replays,
+                "the replay carries the trace_id of the write that caused it, and no tenant");
+        assertTrue(redo.replays.get(0).getUnknownFields().asMap().isEmpty());
+        assertRoutedToNoTenant("Replay");
     }
 }

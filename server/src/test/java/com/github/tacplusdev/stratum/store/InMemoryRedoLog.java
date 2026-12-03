@@ -27,6 +27,8 @@ public final class InMemoryRedoLog implements RedoLog {
     private final List<RedoReplayEntry> log = new ArrayList<>();
     private final List<CompletableFuture<Void>> held = new ArrayList<>();
     private final List<CompletableFuture<Void>> open = new ArrayList<>();
+    private final List<String> appendTraces = new ArrayList<>();
+    private final List<String> replayTraces = new ArrayList<>();
     private boolean reachable = true;
     private boolean holdAcks;
     int appends;
@@ -74,9 +76,20 @@ public final class InMemoryRedoLog implements RedoLog {
         return List.copyOf(log);
     }
 
+    /** The trace_id of every append received, in order. */
+    synchronized List<String> appendTraces() {
+        return List.copyOf(appendTraces);
+    }
+
+    /** The trace_id of every replay asked for, in order. */
+    synchronized List<String> replayTraces() {
+        return List.copyOf(replayTraces);
+    }
+
     @Override
     public synchronized CompletableFuture<Void> append(RedoAppend a) {
         appends++;
+        appendTraces.add(a.getTraceId());
         CompletableFuture<Void> f = new CompletableFuture<>();
         if (!reachable) {
             f.completeExceptionally(Status.UNAVAILABLE.withDescription("redo unreachable").asRuntimeException());
@@ -107,10 +120,11 @@ public final class InMemoryRedoLog implements RedoLog {
     }
 
     @Override
-    public void replay(Consumer<RedoReplayEntry> entry) {
+    public void replay(String traceId, Consumer<RedoReplayEntry> entry) {
         List<RedoReplayEntry> all;
         synchronized (this) {
             replays++;
+            replayTraces.add(traceId);
             if (!reachable) {
                 throw Status.UNAVAILABLE.withDescription("redo unreachable").asRuntimeException();
             }

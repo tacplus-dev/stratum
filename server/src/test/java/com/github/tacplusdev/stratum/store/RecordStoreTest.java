@@ -497,6 +497,59 @@ class RecordStoreTest {
         assertEquals(List.of("t-1"), traces);
     }
 
+    // -----------------------------------------------------------------------
+    // Trace propagation (tacplus-dev/looper#51): a write's redo calls carry its trace_id
+    // -----------------------------------------------------------------------
+
+    /** A write's Append is caused by it, so it carries the write's trace_id. */
+    @Test
+    void aWritesAppendCarriesItsTraceId() throws Exception {
+        InMemoryRedoLog redo = new InMemoryRedoLog();
+        RecordStore s = started(redo);
+
+        s.apply(ops(put(cert("a", 1))).toBuilder().setTraceId("t-1").build());
+        assertEquals(List.of("t-1"), redo.appendTraces());
+    }
+
+    /** An Apply of several ops is one Append, carrying the Apply's trace_id. */
+    @Test
+    void anApplysAppendCarriesItsTraceId() throws Exception {
+        InMemoryRedoLog redo = new InMemoryRedoLog();
+        RecordStore s = started(redo);
+
+        s.apply(ops(put(cert("a", 1)), put(cert("b", 1)), insert(cert("c", 1))).toBuilder()
+                .setTraceId("t-1").build());
+        assertEquals(List.of("t-1"), redo.appendTraces());
+    }
+
+    /**
+     * A write that finds the store out of sync replays inline, for that write: the
+     * Replay carries its trace_id. The keeper's replay ({@link RecordStore#catchUp()},
+     * background work) and a start's carry none.
+     */
+    @Test
+    void anInlineCatchUpCarriesTheWritesTraceIdAndTheKeepersNone() throws Exception {
+        InMemoryRedoLog redo = new InMemoryRedoLog();
+        RecordStore s = store(member(), redo, Duration.ofMillis(300));
+        s.catchUp();
+        assertEquals(List.of(""), redo.replayTraces(), "a start's replay is caused by no request");
+
+        // An unacked write loses the store its place: the next write replays first.
+        redo.holdAcks(true);
+        code(() -> s.apply(ops(put(cert("a", 1))).toBuilder().setTraceId("t-0").build()));
+        redo.holdAcks(false);
+        s.apply(ops(put(cert("b", 1))).toBuilder().setTraceId("t-1").build());
+        assertEquals(List.of("", "t-1"), redo.replayTraces());
+        assertEquals(List.of("t-0", "t-1"), redo.appendTraces());
+
+        // Out of sync again; this time the keeper replays, for no request.
+        redo.holdAcks(true);
+        code(() -> s.apply(ops(put(cert("c", 1))).toBuilder().setTraceId("t-2").build()));
+        redo.holdAcks(false);
+        s.catchUp();
+        assertEquals(List.of("", "t-1", ""), redo.replayTraces());
+    }
+
     @Test
     void theNextSequencerReplaysTheTailItsPredecessorNeverApplied() throws Exception {
         InMemoryRedoLog redo = new InMemoryRedoLog();
