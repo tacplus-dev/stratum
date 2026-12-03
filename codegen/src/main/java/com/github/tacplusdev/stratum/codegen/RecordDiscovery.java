@@ -99,12 +99,29 @@ public final class RecordDiscovery {
         public final String javaPackage;
         /** Java outer class name from option java_outer_classname, e.g. "Letsencrypt". */
         public final String outerClassName;
+        /**
+         * True for the sys record configpush.TenantSliceRecord alone: tacplus
+         * carries it on the plane's S2S half only, so no C2S method serves it,
+         * and it has no (spec.store_namespace) field (see
+         * {@link RecordDiscovery#tenantSliceRecord}).
+         */
+        public final boolean s2sOnly;
 
         public RecordDecl(String protoPackage, String typeName, String protoRelPath,
                           String recordKey, String keyProtoType, List<QueryField> queryFields,
                           String mutability, String storeNamespaceField, String deletedFlagField,
                           boolean isPrivate, String durability,
                           String javaPackage, String outerClassName) {
+            this(protoPackage, typeName, protoRelPath, recordKey, keyProtoType, queryFields, mutability,
+                    storeNamespaceField, deletedFlagField, isPrivate, durability, javaPackage, outerClassName,
+                    false);
+        }
+
+        RecordDecl(String protoPackage, String typeName, String protoRelPath,
+                   String recordKey, String keyProtoType, List<QueryField> queryFields,
+                   String mutability, String storeNamespaceField, String deletedFlagField,
+                   boolean isPrivate, String durability,
+                   String javaPackage, String outerClassName, boolean s2sOnly) {
             this.protoPackage = protoPackage;
             this.typeName = typeName;
             this.protoRelPath = protoRelPath;
@@ -118,6 +135,7 @@ public final class RecordDiscovery {
             this.durability = durability;
             this.javaPackage = javaPackage;
             this.outerClassName = outerClassName;
+            this.s2sOnly = s2sOnly;
         }
 
         /** True when the record type is written once and never updated or deleted. */
@@ -139,7 +157,8 @@ public final class RecordDiscovery {
         public String toString() {
             return fullName() + " (" + protoRelPath + ") key=" + recordKey + " " + durability
                     + (queryFields.isEmpty() ? "" : " query=" + queryFields.size())
-                    + (mutability.isEmpty() ? "" : " " + mutability);
+                    + (mutability.isEmpty() ? "" : " " + mutability)
+                    + (s2sOnly ? " s2s-only" : "");
         }
     }
 
@@ -201,27 +220,135 @@ public final class RecordDiscovery {
             "(\\w[\\w.]*)\\s+(\\w+)\\s*=\\s*\\d+\\s*\\[[^\\]]*\\(spec\\.query_field\\)\\s*=\\s*\\{([^}]*)\\}");
     // Matched only against recordOptionBlock's brace-balanced text.
     private static final Pattern RECORD_PRIVATE = Pattern.compile("\\bprivate\\s*:\\s*true\\b");
+    // The store's (spec.record_store) literal, e.g.
+    //   option (spec.record_store) = {no_bus_ingest: true, config_push: true};
+    private static final Pattern RECORD_STORE_OPTION = Pattern.compile(
+            "option\\s+\\(spec\\.record_store\\)\\s*=\\s*\\{([^}]*)\\}");
+    private static final Pattern CONFIG_PUSH = Pattern.compile("(?<!\\w)config_push\\s*:\\s*true\\b");
+
+    /**
+     * The sys record a {@code (spec.record_store).config_push} store holds its
+     * tenant's pushed config slices in (tacplus#927), as tacplus names it
+     * (proto.TenantSliceRecordPackage, -Name, -Proto and -Key).
+     */
+    static final String TENANT_SLICE_RECORD_PACKAGE = "configpush";
+    static final String TENANT_SLICE_RECORD_NAME = "TenantSliceRecord";
+    static final String TENANT_SLICE_RECORD_PROTO = "sys/configpush.proto";
+    static final String TENANT_SLICE_RECORD_KEY = "slice_field";
 
     private RecordDiscovery() {}
 
-    /** Scans all .proto files under baseDir for record types. */
+    /**
+     * Scans all .proto files under baseDir for record types: every
+     * (spec.record), then configpush.TenantSliceRecord when the store declares
+     * (spec.record_store).config_push.
+     */
     public static List<RecordDecl> discover(Path baseDir) throws IOException {
         List<RecordDecl> result = new ArrayList<>();
         if (!Files.isDirectory(baseDir)) {
             return result;
         }
+        boolean configPush = false;
+        List<Path> protos;
         try (Stream<Path> files = Files.walk(baseDir)) {
-            files.filter(p -> p.toString().endsWith(".proto"))
-                 .sorted()
-                 .forEach(proto -> {
-                     try {
-                         scanProto(proto, baseDir, result);
-                     } catch (IOException e) {
-                         throw new RuntimeException("failed to scan " + proto, e);
-                     }
-                 });
+            protos = files.filter(p -> p.toString().endsWith(".proto")).sorted().toList();
+        }
+        for (Path proto : protos) {
+            scanProto(proto, baseDir, result);
+            configPush |= declaresConfigPush(proto);
+        }
+        if (configPush) {
+            result.add(tenantSliceRecord(baseDir));
         }
         return result;
+    }
+
+    /** True when the proto declares (spec.record_store) with config_push: true. */
+    private static boolean declaresConfigPush(Path proto) throws IOException {
+        String text = String.join("\n", stripLineComments(Files.readAllLines(proto)));
+        Matcher m = RECORD_STORE_OPTION.matcher(text);
+        while (m.find()) {
+            if (CONFIG_PUSH.matcher(m.group(1)).find()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * configpush.TenantSliceRecord as the store's record plane carries it
+     * (tacplus#927): no (spec.record) of its own, since tacplus injects it into
+     * a config_push store's plane alone, on its S2S half, so it is read here
+     * from its sys proto with tacplus's fixed shape (proto.tenantSliceRecordType):
+     * keyed by its int32 slice_field, acked at LOCAL, CRUD, nothing to query on.
+     *
+     * <p>It has no (spec.store_namespace) field. It needs none: a tenant-owned
+     * store's instance is one tenant's, every call to the plane is routed to
+     * it by target_tenant and held to it at the tenant door (tacplus#207), so
+     * every entry is that tenant's. The generators hold it to no namespace.
+     */
+    static RecordDecl tenantSliceRecord(Path baseDir) throws IOException {
+        String fullName = TENANT_SLICE_RECORD_PACKAGE + "." + TENANT_SLICE_RECORD_NAME;
+        Path proto = baseDir.resolve(TENANT_SLICE_RECORD_PROTO);
+        String missing = "the store declares (spec.record_store).config_push, but " + fullName
+                + " is not in " + proto + ": a tacplus that injects it is older than this build expects";
+        if (!Files.isRegularFile(proto)) {
+            throw new IOException(missing);
+        }
+        List<String> lines = stripLineComments(Files.readAllLines(proto));
+        String protoPackage = "";
+        String javaPackage = "";
+        String outerClassName = "";
+        boolean declared = false;
+        for (String line : lines) {
+            String trimmed = line.trim();
+            Matcher m = PACKAGE_DECL.matcher(trimmed);
+            if (m.matches()) {
+                protoPackage = m.group(1);
+            }
+            Matcher jp = JAVA_PACKAGE.matcher(trimmed);
+            if (jp.find()) {
+                javaPackage = jp.group(1);
+            }
+            Matcher joc = JAVA_OUTER_CLASSNAME.matcher(trimmed);
+            if (joc.find()) {
+                outerClassName = joc.group(1);
+            }
+            Matcher msg = MESSAGE_START.matcher(trimmed);
+            if (msg.find() && msg.group(1).equals(TENANT_SLICE_RECORD_NAME)) {
+                declared = true;
+            }
+        }
+        if (!declared || !protoPackage.equals(TENANT_SLICE_RECORD_PACKAGE)) {
+            throw new IOException(missing);
+        }
+        if (outerClassName.isEmpty()) {
+            outerClassName = defaultOuterClassName(proto);
+        }
+        String relPath = baseDir.relativize(proto).toString();
+        return new RecordDecl(protoPackage, TENANT_SLICE_RECORD_NAME, relPath,
+                TENANT_SLICE_RECORD_KEY, "int32", List.of(), "", "", "", false,
+                DEFAULT_DURABILITY, javaPackage, outerClassName, true);
+    }
+
+    /**
+     * protoc's outer class name for a file that declares no
+     * java_outer_classname: the file's base name in camel case
+     * (configpush.proto: Configpush).
+     */
+    private static String defaultOuterClassName(Path proto) {
+        String base = proto.getFileName().toString().replaceFirst("\\.proto$", "");
+        StringBuilder b = new StringBuilder();
+        boolean up = true;
+        for (char c : base.toCharArray()) {
+            if (!Character.isLetterOrDigit(c)) {
+                up = true;
+                continue;
+            }
+            b.append(up ? Character.toUpperCase(c) : c);
+            up = Character.isDigit(c);
+        }
+        return b.toString();
     }
 
     private static void scanProto(Path proto, Path baseDir, List<RecordDecl> result) throws IOException {

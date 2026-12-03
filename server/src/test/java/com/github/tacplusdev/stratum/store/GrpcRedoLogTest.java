@@ -3,10 +3,13 @@
 package com.github.tacplusdev.stratum.store;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 
@@ -98,6 +101,20 @@ class GrpcRedoLogTest {
     private ManagedChannel channel;
     private GrpcRedoLog log;
 
+    /**
+     * A token the generated client reads its exp off, which the fake redo never
+     * checks: a stream is opened on the RedoRotating sibling first, rotated
+     * before that exp, and falls back to the plain method on a server without
+     * the sibling, as this one is (tacplus#322).
+     */
+    private static String token() {
+        Base64.Encoder b64 = Base64.getUrlEncoder().withoutPadding();
+        String header = b64.encodeToString("{\"alg\":\"none\"}".getBytes(StandardCharsets.UTF_8));
+        String payload = b64.encodeToString(("{\"exp\":" + (System.currentTimeMillis() / 1000 + 3600) + "}")
+                .getBytes(StandardCharsets.UTF_8));
+        return header + "." + payload + ".stub-signature";
+    }
+
     @BeforeEach
     void start() throws Exception {
         server = Grpc.newServerBuilderForPort(0, InsecureServerCredentials.create())
@@ -106,7 +123,7 @@ class GrpcRedoLogTest {
                 .start();
         channel = Grpc.newChannelBuilder("127.0.0.1:" + server.getPort(), InsecureChannelCredentials.create())
                 .build();
-        log = new GrpcRedoLog(new RedoGrpcClient(ClientInterceptors.intercept(channel, recorder), () -> "token"));
+        log = new GrpcRedoLog(new RedoGrpcClient(ClientInterceptors.intercept(channel, recorder), GrpcRedoLogTest::token));
     }
 
     @AfterEach
@@ -126,8 +143,10 @@ class GrpcRedoLogTest {
                 .build()).get(5, TimeUnit.SECONDS);
 
         assertEquals(1, redo.appends.size());
-        assertEquals("", redo.appends.get(0).getTenant(), "the redo reads the tenant off the caller's identity");
-        assertEquals(List.of("Append:"), recorder.routes, "a /system call is routed to no tenant");
+        // The redo reads the tenant off the caller's identity: the contract
+        // reserves the field that named one (tacplus#258).
+        assertNull(RedoAppend.getDescriptor().findFieldByName("tenant"));
+        assertEquals(Set.of("Append:"), Set.copyOf(recorder.routes), "a /system call is routed to no tenant");
     }
 
     @Test
@@ -137,7 +156,7 @@ class GrpcRedoLogTest {
 
         assertEquals(1, entries.size());
         assertEquals(List.of(RedoReplayRequest.getDefaultInstance()), redo.replays);
-        assertTrue(redo.replays.get(0).getTenant().isEmpty());
-        assertEquals(List.of("Replay:"), recorder.routes, "a /system call is routed to no tenant");
+        assertNull(RedoReplayRequest.getDescriptor().findFieldByName("tenant"));
+        assertEquals(Set.of("Replay:"), Set.copyOf(recorder.routes), "a /system call is routed to no tenant");
     }
 }

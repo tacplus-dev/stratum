@@ -33,7 +33,17 @@ option (spec.int_const) = {name: "DEFAULT_PORT", value: 8443};
 // Stratum is the record store. Records are written through its own generated
 // write surface and never ingested from the event bus (decisions:
 // tacplus-dev/roadmap stratum-per-tenant-2026-10-25.md, item 3).
-option (spec.record_store) = {no_bus_ingest: true};
+//
+// config_push: the tenant's settings its /system owners hold in memory only
+// (kernel's sign-in settings, tacplus-dev/kernel#70) live here, as the sys
+// record configpush.TenantSliceRecord {slice_field, value}, keyed by the
+// owner's registered tenant_slice_field, on the record plane's S2S half. The
+// generated ServiceManager watches those entries and pushes each acked write
+// to its owner over configpush.ConfigPush (tacplus#927; tacplus-dev/roadmap
+// decisions/skipper-and-admiral-2026-11-01.md, addendum 2026-11-19). The
+// owners are the services registry.yaml gives a tenant_slice_field. See
+// docs/CONFIG_PUSH.md.
+option (spec.record_store) = {no_bus_ingest: true, config_push: true};
 
 // ============================================================================
 // Config

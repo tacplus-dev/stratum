@@ -105,6 +105,9 @@ public final class RecordQueryImplGenerator {
         w.println("    }");
 
         for (RecordDiscovery.RecordDecl e : records) {
+            if (e.s2sOnly) {
+                continue; // configpush.TenantSliceRecord: tacplus emits no C2S half for it
+            }
             String t = e.typeName;
             String fqn = fqn(e);
             boolean hasFilter = !e.queryFields.isEmpty();
