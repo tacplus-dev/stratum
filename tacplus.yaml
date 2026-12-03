@@ -1,5 +1,5 @@
 language: java
-tacplus: "2.6"
+tacplus: "2.8"
 pkg: com.github.tacplusdev.stratum
 output-dir: model/target/generated-sources
 src: proto
@@ -9,8 +9,8 @@ records: all
 # The server tests exercise the record plane over letsencrypt's record
 # (LetsEncryptCert): a test-time need, not the contract.
 # letsencrypt has no release tags, so it is fetched at its head; the services it
-# brings in (its depends, and theirs) are pinned here to lines still on the tacplus
-# line this repository pins, since the first entry for a name wins its version.
+# brings in (its depends, and theirs) are pinned here to lines whose floor the tacplus
+# this repository pins meets, since the first entry for a name wins its version.
 # Unpinned, they float to their heads, and a head on a newer tacplus line stops
 # `just generate` (opa on 2.7, #69).
 test-depends:

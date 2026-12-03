@@ -230,6 +230,17 @@ public final class RecordStore {
         return id.type() + '\u0000' + id.mapKey();
     }
 
+    /**
+     * The revision of the entry of {@code type} with {@code key}, 0 when the
+     * store holds none, read on this member. Unlike {@link ChangeFeed#lastRevision},
+     * which counts only what this member's feed has delivered, it holds for an
+     * entry replayed from the redo or written before this member joined.
+     */
+    public long revision(String type, RedoKey key) {
+        Long r = revisions.get(revisionKey(new EntryId(type, key)));
+        return r == null ? 0L : r;
+    }
+
     // -----------------------------------------------------------------------
     // Start: replay
     // -----------------------------------------------------------------------
