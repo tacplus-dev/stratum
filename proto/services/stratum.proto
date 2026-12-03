@@ -15,6 +15,8 @@ package stratum;
 
 import "sys/spec.proto";
 import "sys/healthreport.proto";
+import "sys/accounting.proto";
+import "vservices/accountingrecord.proto";
 
 option (spec.service) = {tenant_owned: true};
 
@@ -59,6 +61,18 @@ message Config {
   // ack at the level it is owed. A write not acked in time is refused
   // (UNAVAILABLE) and not applied. Default: 10000. Min: 100.
   int32 write_ack_timeout_ms = 9 [(spec.default_int) = 10000, (spec.assert_ge) = 100];
+
+  // accounting_hot_window_seconds is how long an accounting record
+  // (accountingrecord.AccountingRecord) stays hot in its Hazelcast map before
+  // the store moves it to the in-memory Lucene index QueryAccounting searches
+  // (stratum#24). Default: 3600 (an hour). Min: 1.
+  int32 accounting_hot_window_seconds = 11 [(spec.default_int) = 3600, (spec.assert_ge) = 1];
+
+  // accounting_retention_hours is how long an accounting record is kept, from
+  // its timestamp_ms; after it the store deletes the record through the redo.
+  // Never shorter than the hot window: a record is indexed before it expires.
+  // Default: 720 (30 days). Min: 1.
+  int32 accounting_retention_hours = 12 [(spec.default_int) = 720, (spec.assert_ge) = 1];
 
   // Field 10, seed_members, moved to this tenant's StratumTenantConfig
   // (stratum#26): every tenant has its own members, and this Config is the
@@ -115,6 +129,55 @@ message StratumTenantConfig {
 // (tacplus-dev/tacplus#212).
 service StratumMembers {
   option (spec.member_port) = {};
+}
+
+// ============================================================================
+// Accounting
+// ============================================================================
+
+// StratumAccounting searches this tenant's accounting records, hot and indexed
+// alike (stratum#24, docs/ACCOUNTING.md). Only the tenant's own Skipper may
+// call it: the tenant door refuses a call routed to another tenant, and the
+// Admiral reaches a tenant's accounting through its Skipper's channel, never
+// here (tacplus-dev/roadmap decisions/skipper-and-admiral-2026-11-01.md).
+service StratumAccounting {
+  option (spec.service_s2s) = {};
+
+  // QueryAccounting returns the records that match every criterion set, newest
+  // first (timestamp_ms, then accounting_id), a page at a time.
+  rpc QueryAccounting(QueryAccountingRequest) returns (QueryAccountingResponse) {
+    option (spec.rpc) = {principal: RPC_PRINCIPAL_SERVICE, auth_services: ["skipper"], route_field: "target_tenant"};
+  }
+}
+
+message QueryAccountingRequest {
+  // target_tenant is the tid of the tenant whose Stratum answers: this one's.
+  string target_tenant = 1;
+
+  // Criteria; an unset one matches every record.
+  // principal_sub is the caller's verified subject.
+  string principal_sub = 2 [(spec.assert_max_size) = 512];
+  // method is the RPC called, as the record names it.
+  string method = 3 [(spec.assert_max_size) = 512];
+  // outcome is what became of the call.
+  accounting.RpcOutcome outcome = 4;
+  // request_id is the x-request-id the call carried.
+  string request_id = 5 [(spec.assert_max_size) = 256];
+  // from_ms and to_ms bound timestamp_ms: from_ms <= timestamp_ms < to_ms, in
+  // milliseconds since the epoch; 0 leaves that end open.
+  int64 from_ms = 6 [(spec.assert_ge) = 0];
+  int64 to_ms = 7 [(spec.assert_ge) = 0];
+
+  // page_size is the most records one answer holds. Default: 100. Max: 1000.
+  int32 page_size = 8 [(spec.assert_ge) = 0, (spec.assert_le) = 1000];
+  // page_token is the previous answer's next_page_token; empty for the first page.
+  string page_token = 9 [(spec.assert_max_size) = 1024];
+}
+
+message QueryAccountingResponse {
+  repeated accountingrecord.AccountingRecord records = 1;
+  // next_page_token asks for the page after this one; empty on the last page.
+  string next_page_token = 2;
 }
 
 // ============================================================================

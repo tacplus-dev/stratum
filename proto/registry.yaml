@@ -12,3 +12,6 @@ vservices:
       field_id: 71
       contract: https://github.com/tacplus-dev/stratum.git
       visibility: public
+    - name: accountingrecord
+      field_id: 52
+      visibility: private

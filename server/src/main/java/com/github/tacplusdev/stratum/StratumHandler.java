@@ -22,6 +22,7 @@ import com.hazelcast.core.HazelcastInstance;
 
 import com.github.tacplusdev.stratum.hazelcast.MemberNetwork;
 import com.github.tacplusdev.stratum.hazelcast.StratumMapConfig;
+import com.github.tacplusdev.stratum.store.AccountingTier;
 import com.github.tacplusdev.stratum.store.GrpcRedoLog;
 import com.github.tacplusdev.stratum.store.RecordStore;
 import com.github.tacplusdev.stratum.model.s2sm.ServiceManager;
@@ -47,8 +48,13 @@ import com.github.tacplusdev.stratum.model.types.sys.x509.X509;
  * UNAVAILABLE.
  *
  * <p>A later config never rebuilds the store: its rows are memory, and tearing
- * the member down would turn a config change into a replay. The ack timeout
- * applies at once; hazelcast_memory_mb at the next start.
+ * the member down would turn a config change into a replay. The ack timeout and
+ * the accounting windows apply at once; hazelcast_memory_mb at the next start.
+ *
+ * <p>The store's accounting records (stratum#24) are hot in their map for the
+ * hot window, then in the sequencer's in-memory Lucene index until their
+ * retention ends: the {@link AccountingTier}, swept by its own thread, and
+ * searched by StratumAccounting.QueryAccounting.
  *
  * <p>The members to join are not in that Config, which is the same for every
  * tenant: they are this tenant's own StratumTenantConfig.seed_members, read from
@@ -60,15 +66,20 @@ public class StratumHandler extends StratumVServiceBase {
 
     /** The longest the keeper waits between replay attempts while the redo is unreachable. */
     private static final long MAX_REPLAY_BACKOFF_MS = 30_000;
+    /** The accounting sweep runs every tenth of the hot window, within these bounds. */
+    private static final long MIN_SWEEP_MS = 1_000;
+    private static final long MAX_SWEEP_MS = 60_000;
 
     private final ServiceManager sm;
     private volatile Stratum.Config config;
     // volatile: the record plane reads these from gRPC threads on every call.
     private volatile RecordStore store;
     private volatile StratumStores stores;
+    private volatile AccountingTier accounting;
     // The forwards to the other members' ports, opened once: a retried start reuses them.
     private MemberNetwork network;
     private Thread keeper;
+    private Thread sweeper;
     private StratumRecordMaps recordMaps;
 
     public StratumHandler(ServiceManager sm) {
@@ -117,6 +128,26 @@ public class StratumHandler extends StratumVServiceBase {
     @Override
     public com.github.tacplusdev.stratum.model.s2sm.internal.grpc.servers.services.stratum.StratumStateService.StratumStateServiceHandler getStratumStateGrpcImpl() {
         return new com.github.tacplusdev.stratum.model.s2sm.internal.grpc.servers.services.stratum.StratumStateService.StratumStateServiceHandler() {};
+    }
+
+    /**
+     * QueryAccounting: this tenant's accounting records, hot and indexed alike,
+     * answered on the sequencer ({@link AccountingTier#query}). The generated
+     * wrapper admits only the tenant's own Skipper, routed to this tenant.
+     */
+    @Override
+    public com.github.tacplusdev.stratum.model.s2sm.internal.grpc.servers.services.stratum.StratumAccounting.StratumAccountingHandler getStratumAccountingGrpcImpl() {
+        return new com.github.tacplusdev.stratum.model.s2sm.internal.grpc.servers.services.stratum.StratumAccounting.StratumAccountingHandler() {
+            @Override
+            public Stratum.QueryAccountingResponse queryAccounting(Caller caller, Stratum.QueryAccountingRequest request)
+                    throws ProtoException {
+                if (accounting == null) {
+                    provideRecordPlane();
+                }
+                // The request goes to the sequencer whole, its trace_id with it.
+                return accounting.query(request);
+            }
+        };
     }
 
     @Override
@@ -244,27 +275,39 @@ public class StratumHandler extends StratumVServiceBase {
      */
     private synchronized void applyConfig(Stratum.Config cfg) {
         Duration ackTimeout = Duration.ofMillis(cfg.getWriteAckTimeoutMs());
+        long hotWindowMs = hotWindowMs(cfg);
+        long retentionMs = retentionMs(cfg);
         if (store != null) {
             store.setAckTimeout(ackTimeout);
+            accounting.setWindows(hotWindowMs, retentionMs);
             this.config = cfg;
-            log.info("config: write_ack_timeout_ms={} (hazelcast_memory_mb={} applies at the next start)",
-                    cfg.getWriteAckTimeoutMs(), cfg.getHazelcastMemoryMb());
+            log.info("config: write_ack_timeout_ms={}, accounting_hot_window_seconds={}, accounting_retention_hours={}"
+                            + " (hazelcast_memory_mb={} applies at the next start)",
+                    cfg.getWriteAckTimeoutMs(), cfg.getAccountingHotWindowSeconds(),
+                    cfg.getAccountingRetentionHours(), cfg.getHazelcastMemoryMb());
             return;
         }
-        log.info("config: hazelcast_memory_mb={}, write_ack_timeout_ms={}",
-                cfg.getHazelcastMemoryMb(), cfg.getWriteAckTimeoutMs());
+        log.info("config: hazelcast_memory_mb={}, write_ack_timeout_ms={}, accounting_hot_window_seconds={},"
+                        + " accounting_retention_hours={}", cfg.getHazelcastMemoryMb(), cfg.getWriteAckTimeoutMs(),
+                cfg.getAccountingHotWindowSeconds(), cfg.getAccountingRetentionHours());
         String tenant = tenant();
         HazelcastInstance hz = Hazelcast.newHazelcastInstance(StratumMapConfig.build(tenant,
                 memberNetwork(tenant), StratumMapConfig.configuredBackupCount(), StratumMapConfig.configuredZone()));
         try {
             RecordStore s = new RecordStore(hz, new StratumRecordTypes(),
                     new GrpcRedoLog(sm.getGrpcClients().sys().redo()), ackTimeout);
+            // Before the first replay, which rebuilds its index.
+            AccountingTier tier = new AccountingTier(s, hotWindowMs, retentionMs);
             stores = new StratumStores(hz);
+            accounting = tier;
             store = s;
             this.config = cfg;
             keeper = new Thread(() -> keepInSync(s), "stratum-replay");
             keeper.setDaemon(true);
             keeper.start();
+            sweeper = new Thread(() -> sweep(tier), "stratum-accounting");
+            sweeper.setDaemon(true);
+            sweeper.start();
         } catch (RuntimeException e) {
             // Nothing holds the member: take it out of the cluster rather than leave
             // it owning partitions nobody can reach.
@@ -301,6 +344,37 @@ public class StratumHandler extends StratumVServiceBase {
         }
     }
 
+    /** The hot window, in ms; the default when a config leaves it unset. */
+    static long hotWindowMs(Stratum.Config cfg) {
+        int s = cfg.getAccountingHotWindowSeconds() > 0 ? cfg.getAccountingHotWindowSeconds() : 3600;
+        return s * 1_000L;
+    }
+
+    /** The retention, in ms; the default when a config leaves it unset. */
+    static long retentionMs(Stratum.Config cfg) {
+        int h = cfg.getAccountingRetentionHours() > 0 ? cfg.getAccountingRetentionHours() : 720;
+        return h * 3_600_000L;
+    }
+
+    /**
+     * Sweeps the accounting tier every tenth of its hot window (between 1 s and
+     * a minute): hot records past the window into the index, and records past
+     * their retention out of the store.
+     */
+    private void sweep(AccountingTier tier) {
+        while (!Thread.currentThread().isInterrupted()) {
+            try {
+                Thread.sleep(Math.min(MAX_SWEEP_MS, Math.max(MIN_SWEEP_MS, hotWindowMs(config) / 10)));
+                // trace: unrelated: the accounting sweep is background work no request causes
+                tier.sweep();
+            } catch (InterruptedException e) {
+                return;
+            } catch (RuntimeException e) {
+                log.warn("accounting sweep failed, retrying at the next one: {}", e.getMessage());
+            }
+        }
+    }
+
     @Override
     public void newTlsCert(X509.X509CertChain certChain, byte[] privateKeyDer) throws Exception {
         // mTLS for the redo client is handled by the generated ServiceManager.
@@ -311,6 +385,12 @@ public class StratumHandler extends StratumVServiceBase {
         log.info("stratum shutting down");
         if (keeper != null) {
             keeper.interrupt();
+        }
+        if (sweeper != null) {
+            sweeper.interrupt();
+        }
+        if (accounting != null) {
+            accounting.shutdown();
         }
         RecordStore s = store;
         if (s != null) {

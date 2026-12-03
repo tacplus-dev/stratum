@@ -252,6 +252,26 @@ the looper then marks it `promoted` or `declined` here with the date.
   red again with no change here. letsencrypt should cut releases, so that stratum can name `letsencrypt@X.Y`.
   For the long term, tacplus could resolve a depends at the newest tag whose floor the running compiler
   meets, not at its head (#67's option 2). That change would cover every release line in the fleet, so it needs a tacplus issue.
+- **Who reads the system Stratum's accounting** (2026-12-03, #24): `QueryAccounting` and the record's `s2s_read`
+  admit the Skipper only, because a tenant's accounting reaches the Admiral through its Skipper's channel
+  (decisions/skipper-and-admiral-2026-11-01.md). The system Stratum has no Skipper, so nothing reads the
+  system's own accounting yet. Naming `admiral` there would also admit it to every tenant's Stratum, since the
+  tenant door admits `/system`. A per-tenant grant (the Admiral on the system Stratum only) needs a
+  tacplus feature or a decision.
+- **Accounting by trace id** (2026-12-03, #24): the issue asks for queries by request or trace id, but the
+  accounting record carries `request_id` only. tacplus 2.8's `accounting.Event` has no trace id, and a store
+  clears field 200. Adding a `trace_id` to the record (its own field number, filled by the sink) is tacplus's
+  change, tacplus#273's follow-up; then QueryAccounting takes it as one more criterion.
+- **The accounting hot tier is scanned, not indexed** (2026-12-03, #24): the sweep selects the hot records
+  past the window, and QueryAccounting the hot records that match, with a predicate every member evaluates over
+  its whole partition of the map. That is fine for an hour's records. For long windows or high volume, a
+  Hazelcast index on `timestamp_ms` and the criteria (an attribute extractor over the proto row) would make
+  both a lookup.
+- **The accounting index lives on the sequencer alone** (2026-12-03, #24): its memory and every
+  QueryAccounting land on one member, and every replay (a start, a takeover, a catch-up after an unacked write)
+  re-indexes every record past the window. Partitioning the index by Hazelcast partition owner would spread
+  both, at the cost of rebuilding a partition's slice on migration. Worth it once a tenant's retained
+  accounting outgrows one member.
 
 ## Promoted / declined
 

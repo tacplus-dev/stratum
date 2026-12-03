@@ -9,6 +9,10 @@ It also holds the tenant's settings that `/system` services keep in memory only,
 owners: the kernel's sign-in settings are `configpush.TenantSliceRecord` field 1, value a binary
 `credentials.KernelTenantSettings` ([docs/CONFIG_PUSH.md](docs/CONFIG_PUSH.md)).
 
+It is the tenant's accounting store too: `accountingrecord.AccountingRecord`, one per accounted call, hot in
+memory for a window, then in an in-memory Lucene index, retained and then deleted, searched by the tenant's
+Skipper with `StratumAccounting.QueryAccounting` ([docs/ACCOUNTING.md](docs/ACCOUNTING.md)).
+
 ## Build
 
 ```

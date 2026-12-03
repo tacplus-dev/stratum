@@ -16,13 +16,19 @@ Decision: tacplus-dev/roadmap `decisions/stratum-per-tenant-2026-10-25.md`. Issu
 - **Per tenant.** `(spec.service) = {tenant_owned: true}`: one Stratum per tenant, `people` included,
   placed by config. No tenant is special in code.
 - **In memory.** Rows live in Hazelcast maps, one per record type, spread across the tenant's members.
-  Backups are zone-aware (`STRATUM_ZONE`). Nothing is evicted; the whole dataset stays resident. Memory
+  Backups are zone-aware (`STRATUM_ZONE`). Nothing is evicted; the whole dataset stays resident (accounting
+  records too: past their hot window they move to an in-memory index, below). Memory
   is for availability, not durability.
 - **Durability is the redo service.** A write is applied only after the redo service acked it at the
   record type's durability level (MEMORY, LOCAL, REMOTE). Every start replays the tenant from the redo.
   See [docs/DURABILITY.md](docs/DURABILITY.md).
 - **Language:** Java. `tacplus.yaml` sets `records: all`: the generated surface covers every
   `(spec.record)` in the fleet.
+- **Accounting** (stratum#24, [docs/ACCOUNTING.md](docs/ACCOUNTING.md)): Stratum declares the accounting
+  record, `accountingrecord.AccountingRecord`, and holds it like any record, except that it ages out of its
+  map. It is hot for `accounting_hot_window_seconds`, then held in an in-memory Lucene index on the sequencer,
+  then deleted through the redo after `accounting_retention_hours`. `StratumAccounting.QueryAccounting` searches
+  hot and indexed records alike, for the tenant's Skipper only.
 
 ### The record plane
 
@@ -62,11 +68,14 @@ Stratum's hand-written code names no record type.
 | `server/.../store/EntryLocks.java`, `EntryId.java` | Entry locks in canonical order (record type, then key); map locks. |
 | `server/.../store/WriteOp.java`, `RecordType.java`, `RecordTypes.java` | One decoded write; what the store knows of a record type. |
 | `server/.../store/RedoLog.java`, `GrpcRedoLog.java` | The redo service through its generated client: one `Append` stream per store, a `Replay` per catch-up, a tenant to `/system` call routed by no field. |
+| `server/.../store/Tier.java` | Rows a tier holds outside their map: still the store's and still in the log, found by a write's condition and a point read, deleted by a delete, and rebuilt by every replay. |
+| `server/.../store/AccountingTier.java`, `AccountingIndex.java` | The accounting store (stratum#24): the sweep that moves hot records past the window into the in-memory Lucene index and expires them past their retention, the index rebuilt by each replay on the sequencer, and QueryAccounting, forwarded to the sequencer. |
 | `server/.../store/ChangeFeed.java` | Each member's view of committed changes: what Watch serves, with 4096 changes of history per type. |
 | `server/.../hazelcast/StratumMapConfig.java` | Hazelcast config: cluster `stratum-<tid>` (the tid from the instance's own SPIFFE identity), bound to the member port's loopback target, TCP/IP join to the other members only (never multicast), one map per record type, backups, zone-aware grouping, the change topic, the sequencer executor. No eviction. |
 | `server/.../hazelcast/MemberNetwork.java` | Hazelcast behind the generated member port (#17, tacplus#212): which seed is this member, its loopback alias (`127.0.2.<i+1>`, the same on every member), and a forward to each other member's port. |
 | `server/.../hazelcast/ProtoMessageSerializer.java` | Rows travel as (proto full name, proto bytes), never as a Java class name. |
-| `proto/services/stratum.proto` | Config (`hazelcast_memory_mb`, `write_ack_timeout_ms`: the same for every tenant), the tenant-scope slice `StratumTenantConfig` (`seed_members`, per tenant, read from kernel's `ConfigState.tenant_configs`, #26), state, health, the `redolog.Redo` client declaration, and `StratumMembers` (no RPC: `(spec.member_port)`). |
+| `proto/vservices/accountingrecord.proto` | The accounting record, `accountingrecord.AccountingRecord`, in tacplus's shape (tacplus#273): append-only, LOCAL, written by any of the tenant's services, read by its Skipper. |
+| `proto/services/stratum.proto` | Config (`hazelcast_memory_mb`, `write_ack_timeout_ms`, `accounting_hot_window_seconds`, `accounting_retention_hours`: the same for every tenant), `StratumAccounting.QueryAccounting`, the tenant-scope slice `StratumTenantConfig` (`seed_members`, per tenant, read from kernel's `ConfigState.tenant_configs`, #26), state, health, the `redolog.Redo` client declaration, and `StratumMembers` (no RPC: `(spec.member_port)`). |
 
 `server/...` is `server/src/main/java/com/github/tacplusdev/stratum`.
 

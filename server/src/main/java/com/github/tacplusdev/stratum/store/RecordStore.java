@@ -29,6 +29,7 @@ import com.hazelcast.cluster.Member;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.core.HazelcastInstanceAware;
 import com.hazelcast.map.IMap;
+import com.hazelcast.query.Predicate;
 import com.hazelcast.topic.ITopic;
 
 import io.grpc.Status;
@@ -86,6 +87,13 @@ import com.github.tacplusdev.stratum.model.types.vservices.query.Query;
  * member that becomes the sequencer replays too, applying only what the store
  * has not applied yet, so a write the old sequencer appended but never applied
  * is not lost: the log is the database.
+ *
+ * <h2>Tiers</h2>
+ * A {@link Tier} may take rows of a type out of its map ({@link #moveToTier}):
+ * they stay the store's, and in the log. A write's condition and a point read
+ * find them there, a delete removes them from it, and every replay hands the
+ * tier the whole log to rebuild from. The accounting tier is the one there is
+ * (stratum#24).
  */
 public final class RecordStore {
 
@@ -117,6 +125,7 @@ public final class RecordStore {
     private final IMap<String, Long> meta;
     private final ITopic<ChangeFeed.Committed> changes;
     private final UUID changesListener;
+    private volatile Tier tier = Tier.NONE;
 
     /** Writes hold it shared; a catch-up holds it exclusively. */
     private final ReentrantReadWriteLock gate = new ReentrantReadWriteLock();
@@ -183,6 +192,11 @@ public final class RecordStore {
     }
 
     public RecordTypes types() { return types; }
+
+    /** Installs the tier that holds rows outside the maps; set before the first replay. */
+    public void setTier(Tier tier) {
+        this.tier = tier == null ? Tier.NONE : tier;
+    }
 
     public ChangeFeed feed() { return feed; }
 
@@ -272,11 +286,14 @@ public final class RecordStore {
         long lastRevision = meta.getOrDefault(LAST_REVISION, 0L);
         boolean fresh = applied == 0 && !readable();
         redo.reset();
-        Replay r = new Replay(applied, fresh);
+        Replay r = new Replay(applied, fresh, tier.replay());
         long started = System.currentTimeMillis();
         try {
             redo.replay(r::entry);
             r.end();
+            if (r.tierReplay != null) {
+                r.tierReplay.end();
+            }
         } catch (RuntimeException e) {
             throw new ProtoException(ProtoException.UNAVAILABLE,
                     "replaying the tenant from the redo service failed: " + e.getMessage(), e);
@@ -301,6 +318,7 @@ public final class RecordStore {
     private final class Replay {
         final long applied;
         final boolean fresh;
+        final Tier.Replay tierReplay;
         long lastSeq;
         long maxRevision;
         long appliedOps;
@@ -308,13 +326,17 @@ public final class RecordStore {
         boolean resync;
         final Map<String, Set<String>> snapshotKeys = new HashMap<>();
 
-        Replay(long applied, boolean fresh) {
+        Replay(long applied, boolean fresh, Tier.Replay tierReplay) {
             this.applied = applied;
             this.fresh = fresh;
+            this.tierReplay = tierReplay;
             this.lastSeq = applied;
         }
 
         void entry(RedoReplayEntry e) {
+            if (tierReplay != null) {
+                tierReplay.entry(e);
+            }
             if (e.getFromSnapshot()) {
                 if (e.getSeq() <= applied) {
                     // The maps already hold everything this snapshot folds in.
@@ -401,6 +423,7 @@ public final class RecordStore {
                 if (c.getOp() == RedoOp.REDO_OP_DELETE) {
                     Message old = map(t).remove(id.mapKey());
                     revisions.delete(revisionKey(id));
+                    tier.deleted(t, id.mapKey());
                     if (old != null) {
                         out.add(new ChangeFeed.Change(t.fullName(), id.mapKey(), ChangeFeed.Kind.DELETE,
                                 t.namespaceOf(old), old.toByteArray(), c.getRevision()));
@@ -454,13 +477,34 @@ public final class RecordStore {
         for (Query.RecordOp op : request.getOpsList()) {
             ops.add(types.decode(op));
         }
+        return applyOpsHere(ops, Durability.forNumber(Math.max(Durability.DURABILITY_MEMORY_VALUE,
+                request.getDurabilityValue())));
+    }
+
+    /**
+     * Deletes entries the store's own lifecycle has expired, a tier's rows
+     * included, all or nothing, through the redo like any write. Runs on the
+     * sequencer only: UNAVAILABLE anywhere else.
+     */
+    public Query.RecordApplyResponse expire(List<WriteOp> deletes) throws ProtoException {
+        for (WriteOp op : deletes) {
+            if (op.kind != WriteOp.Kind.DELETE) {
+                throw new ProtoException(ProtoException.INVALID_ARGUMENT, "expire deletes only: " + op);
+            }
+        }
+        if (!isSequencer()) {
+            throw new ProtoException(ProtoException.UNAVAILABLE, "only the sequencer expires entries");
+        }
+        return applyOpsHere(deletes, Durability.DURABILITY_MEMORY);
+    }
+
+    private Query.RecordApplyResponse applyOpsHere(List<WriteOp> ops, Durability requested) throws ProtoException {
         if (ops.isEmpty()) {
             throw new ProtoException(ProtoException.INVALID_ARGUMENT, "the operation carries no write");
         }
         Set<EntryId> seen = new HashSet<>();
         List<EntryId> entries = new ArrayList<>();
-        Durability owed = Durability.forNumber(Math.max(Durability.DURABILITY_MEMORY_VALUE,
-                request.getDurabilityValue()));
+        Durability owed = requested;
         for (WriteOp op : ops) {
             if (!seen.add(op.entry)) {
                 throw new ProtoException(ProtoException.INVALID_ARGUMENT,
@@ -497,9 +541,10 @@ public final class RecordStore {
         List<Message> stored = new ArrayList<>(ops.size());
         for (int i = 0; i < ops.size(); i++) {
             WriteOp op = ops.get(i);
-            Message row = map(op.type).get(op.entry.mapKey());
+            Stored current = current(op.type, op.entry.mapKey());
+            Message row = current == null ? null : current.row;
             check(op, row, i, ops.size());
-            checkUnchanged(op, row, i, ops.size());
+            checkUnchanged(op, current, i, ops.size());
             stored.add(row);
         }
 
@@ -574,6 +619,7 @@ public final class RecordStore {
                     Message old = stored.get(i);
                     map(op.type).delete(key);
                     revisions.delete(revisionKey(op.entry));
+                    tier.deleted(op.type, key);
                     out.add(new ChangeFeed.Change(op.type.fullName(), key, ChangeFeed.Kind.DELETE,
                             op.type.namespaceOf(old), old.toByteArray(), revision));
                 } else {
@@ -633,19 +679,33 @@ public final class RecordStore {
     }
 
     /**
+     * The entry's row and revision: its map's, else its tier's; null when the
+     * store holds neither. Called with the entry locked.
+     */
+    private Stored current(RecordType t, String mapKey) {
+        Message row = map(t).get(mapKey);
+        if (row == null) {
+            return tier.row(t, mapKey);
+        }
+        Long revision = revisions.get(t.fullName() + '\u0000' + mapKey);
+        return new Stored(row, revision == null ? 0L : revision);
+    }
+
+    /**
      * ReplaceIfUnchanged's comparison, made against the stored revision as well
      * as the row; called with the entry locked.
      */
-    private void checkUnchanged(WriteOp op, Message row, int i, int n) throws ProtoException {
+    private void checkUnchanged(WriteOp op, Stored current, int i, int n) throws ProtoException {
         if (op.kind != WriteOp.Kind.REPLACE_IF_UNCHANGED) {
             return;
         }
         String at = n == 1 ? "" : "op " + i + ": ";
+        Message row = current == null ? null : current.row;
         if (op.expectedRevision != null) {
-            Long current = revisions.get(revisionKey(op.entry));
-            if (current == null || current.longValue() != op.expectedRevision) {
+            Long revision = current == null ? null : current.revision;
+            if (revision == null || revision.longValue() != op.expectedRevision) {
                 throw new ProtoException(ProtoException.ABORTED, at + op.entry + " changed: revision "
-                        + current + ", expected " + op.expectedRevision);
+                        + revision + ", expected " + op.expectedRevision);
             }
         } else if (op.expectedItem != null && !op.expectedItem.equals(row)) {
             throw new ProtoException(ProtoException.ABORTED, at + op.entry + " changed: the stored row"
@@ -737,12 +797,74 @@ public final class RecordStore {
         }
         EntryId id = new EntryId(type, key);
         try (EntryLocks.Hold held = locks.lockEntries(List.of(id))) {
-            Message row = map(t).get(id.mapKey());
-            if (row == null || (namespace != null && !namespace.isEmpty() && !namespace.equals(t.namespaceOf(row)))) {
+            Stored s = current(t, id.mapKey());
+            if (s == null || (namespace != null && !namespace.isEmpty() && !namespace.equals(t.namespaceOf(s.row)))) {
                 throw new ProtoException(ProtoException.NOT_FOUND, id + " not found");
             }
-            Long revision = revisions.get(revisionKey(id));
-            return new Stored(row, revision == null ? 0L : revision);
+            return s;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Tiers
+    // -----------------------------------------------------------------------
+
+    /**
+     * Moves the rows of {@code type} that {@code due} selects out of its map
+     * into the tier, {@code batch} entries at a time, each batch with its
+     * entries locked, so no write and no point read sees an entry between the
+     * two. Nothing is written to the log: the rows are unchanged, only held
+     * elsewhere. Runs on the sequencer, in sync with the log; does nothing
+     * anywhere else.
+     *
+     * @param due evaluated on the members that own the rows, so serializable
+     * @return how many rows moved
+     */
+    public int moveToTier(RecordType type, Predicate<String, Message> due, int batch) {
+        if (!isSequencer() || !inSync) {
+            return 0;
+        }
+        gate.readLock().lock();
+        try {
+            if (!isSequencer() || !inSync) {
+                return 0;
+            }
+            List<String> keys = new ArrayList<>(map(type).keySet(due));
+            int moved = 0;
+            for (int from = 0; from < keys.size(); from += batch) {
+                moved += moveBatch(type, keys.subList(from, Math.min(keys.size(), from + batch)));
+            }
+            return moved;
+        } finally {
+            gate.readLock().unlock();
+        }
+    }
+
+    /** One batch of {@link #moveToTier}, its entries locked. */
+    private int moveBatch(RecordType type, List<String> keys) {
+        Map<String, Message> rowsByKey = map(type).getAll(new HashSet<>(keys));
+        List<EntryId> ids = new ArrayList<>(rowsByKey.size());
+        for (Message row : rowsByKey.values()) {
+            ids.add(new EntryId(type.fullName(), type.keyOf(row)));
+        }
+        try (EntryLocks.Hold held = locks.lockEntries(ids)) {
+            List<Tier.Moved> rows = new ArrayList<>(ids.size());
+            for (EntryId id : ids) {
+                Message row = map(type).get(id.mapKey());
+                if (row == null) {
+                    continue; // deleted since it was selected
+                }
+                Long revision = revisions.get(revisionKey(id));
+                rows.add(new Tier.Moved(id.mapKey(), new Stored(row, revision == null ? 0L : revision)));
+            }
+            // The tier holds them before the map lets them go: a reader in
+            // between sees a row twice, never not at all.
+            tier.moved(type, rows);
+            for (Tier.Moved m : rows) {
+                map(type).delete(m.mapKey());
+                revisions.delete(type.fullName() + '\u0000' + m.mapKey());
+            }
+            return rows.size();
         }
     }
 

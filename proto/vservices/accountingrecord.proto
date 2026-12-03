@@ -1,0 +1,75 @@
+// The accounting record: one per accounted call, stored in the caller's own
+// tenant's Stratum (the system's in the system Stratum), stratum#24.
+//
+// Accounting (tacplus#273) says who called what and what became of it: the
+// method, the gRPC code, the typed outcome and reason, the caller's verified
+// subject and the handler's typed metrics, never request data. This is the
+// stored, flat form of an accounting.Event that tacplus's accounting sink
+// fills (tacplus names it accountingrecord.AccountingRecord and checks every
+// string here is (spec.accounting_safe)); the fields and their numbers are
+// tacplus's own (cross-test/proto-accounting-sink), so the sink fills them
+// as it always has.
+//
+// It is an ordinary record of this store (stratum-per-tenant-2026-10-25: no
+// event-bus ingest, the redo is the durability): the sink writes it through
+// the record plane's generated write surface, InsertIfAbsent and Apply,
+// routed by target_tenant to its own tenant's Stratum only, so a tenant's
+// records never reach another tenant's Stratum or the system's (tacplus#207,
+// stratum#20). Writes are acked at LOCAL, and the store holds a record:
+//
+//   - hot, in its Hazelcast map, for Config.accounting_hot_window_seconds;
+//   - then in the in-memory Lucene index on the sequencer, where
+//     Stratum.QueryAccounting searches it by subject, method, outcome, request
+//     and time (docs/ACCOUNTING.md);
+//   - until Config.accounting_retention_hours, when the store deletes it
+//     through the redo, which compacts it away.
+//
+// Stratum's own writes of these records are S2S calls, which tacplus never
+// accounts, and Stratum publishes no accounting topic, so storing accounting
+// records emits no accounting (tacplus#273's recursion rule).
+syntax = "proto3";
+
+package accountingrecord;
+
+import "sys/accounting.proto";
+import "sys/spec.proto";
+
+option (spec.vservice) = {
+  name: "accountingrecord"
+};
+
+message AccountingRecord {
+  option (spec.record) = {
+    key: "accounting_id"
+    owner: "spiffe_id"
+    // Every service of the tenant records its own calls. The write surface
+    // stamps the owner, spiffe_id, with the writer's verified identity.
+    s2s_write: {auth_services: ["*"]}
+    // Only the tenant's Skipper reads its tenant's accounting; the Admiral
+    // reaches it through the Skipper's channel, never here
+    // (skipper-and-admiral-2026-11-01).
+    s2s_read: {auth_services: ["skipper"]}
+    mutability: MUTABILITY_APPEND_ONLY
+    durability: DURABILITY_LOCAL
+  };
+
+  string accounting_id = 1 [(spec.assert_required) = true, (spec.accounting_safe) = true];
+  // The writer's verified SPIFFE identity, stamped by the write surface.
+  string spiffe_id = 2 [(spec.identity_spiffe_subject) = true, (spec.accounting_safe) = true];
+  string request_id = 3 [(spec.query_field) = {op: QUERY_OP_EQ}, (spec.accounting_safe) = true];
+  string source_id = 4 [(spec.accounting_safe) = true];
+  int64 timestamp_ms = 5 [(spec.query_field) = {op: QUERY_OP_RANGE}];
+  accounting.EventLevel level = 6;
+  string method = 7 [(spec.query_field) = {op: QUERY_OP_EQ}, (spec.accounting_safe) = true];
+  int32 code = 8;
+  int64 duration_ms = 9;
+  // The caller's verified subject (its token's sub).
+  string principal_sub = 10 [(spec.query_field) = {op: QUERY_OP_EQ}, (spec.accounting_safe) = true];
+  string namespace = 11 [(spec.store_namespace) = true, (spec.query_field) = {op: QUERY_OP_EQ},
+      (spec.accounting_safe) = true];
+  // The typed outcome, its reason and the handler's metrics (tacplus#273).
+  accounting.RpcOutcome outcome = 12;
+  accounting.RpcReason reason = 13;
+  int64 records_returned = 14;
+  int64 bytes = 15;
+}

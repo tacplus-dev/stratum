@@ -182,10 +182,11 @@
 				<scope>import</scope>
 			</dependency>
 			<!--
-			  The warm disk tier. lucene-core ALONE is the whole dependency: every
-			  (spec.query_field) criterion is an exact match or a numeric range, so
-			  nothing is analysed and lucene-analysis-common is not needed. Lucene 10
-			  requires Java 21, which maven.compiler.release already sets.
+			  The accounting index (stratum#24), held in memory (ByteBuffersDirectory).
+			  lucene-core ALONE is the whole dependency: every criterion is an exact
+			  match or a time range, so nothing is analysed and lucene-analysis-common
+			  is not needed. Lucene 10 requires Java 21, which maven.compiler.release
+			  already sets.
 			-->
 			<dependency>
 				<groupId>org.apache.lucene</groupId>
