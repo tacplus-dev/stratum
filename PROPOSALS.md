@@ -212,7 +212,9 @@ the looper then marks it `promoted` or `declined` here with the date.
   `security-baseline.json` has to move in the same commit (`looper-scan baseline` over a scan of the new digest). If
   it doesn't, the next nightly reports every unfixed advisory as new again. A bot, or a nightly check that `latest`
   has moved past the pin, could open that commit and file a `bug` when the new digest fixes a HIGH. Without one, a
-  fixed base reaches main only when someone notices.
+  fixed base reaches main only when someone notices. Since #45 the `FROM` names its tag beside the digest
+  (`:latest@sha256:`), which the nightly maintenance of tacplus-dev/looper#234 is to move; whether that maintenance
+  regenerates `security-baseline.json` in the same commit is still to check.
 - **Scope the jackson exceptions by `where`** (2026-11-28, #40): looper-scan now warns that each of the eight
   jackson entries in `security-exceptions.yaml` (#28) has no `where`, so it accepts its id in every file, not only
   in the jackson Hazelcast 5.7.0 shades. A `where` glob on the release jar (`server/target/stratum.jar`, looper#182) would

@@ -24,12 +24,15 @@ ADD --chmod=0755 --checksum=sha256:${LAUNCHER_SHA256_amd64} \
 ADD --chmod=0755 --checksum=sha256:${LAUNCHER_SHA256_arm64} \
     https://github.com/tacplus-dev/launcher/releases/download/${LAUNCHER_VERSION}/launcher-linux-arm64 /launcher-arm64
 
-# The base is pinned by digest, so the image main builds is the image main
-# names: move the digest in a commit of its own when distroless publishes
-# fixes (#40). Its unfixed MEDIUM, LOW and UNKNOWN advisories are recorded in
-# security-baseline.json under this digest: a commit that moves the digest
-# moves them too (`looper-scan baseline`), or the next nightly reports them new.
-FROM gcr.io/distroless/java21-debian13@sha256:e5ddc8b22604bf842e43e0e3cc6694da4c3440714749121f024e2ee1d1808539
+# The base is pinned by digest, its tag beside it, so the image main builds is
+# the image main names, scanned (#40, #45; tacplus-dev/roadmap
+# decisions/security-gates-ship-only-2026-11-23.md, point 2):
+# ReleaseImageBaseDigestTest fails on any FROM without one. Nightly maintenance
+# moves the digest in a commit of its own (tacplus-dev/looper#234). Its unfixed
+# MEDIUM, LOW and UNKNOWN advisories are recorded in security-baseline.json
+# under this reference: a commit that moves it moves them too (`looper-scan
+# baseline`), or the next nightly reports them new.
+FROM gcr.io/distroless/java21-debian13:latest@sha256:e5ddc8b22604bf842e43e0e3cc6694da4c3440714749121f024e2ee1d1808539
 
 ARG BUILD_DATE
 ARG VCS_REF
