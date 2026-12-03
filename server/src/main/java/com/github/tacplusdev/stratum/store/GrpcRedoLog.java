@@ -139,10 +139,10 @@ public final class GrpcRedoLog implements RedoLog {
     }
 
     @Override
-    public void replay(Consumer<RedoReplayEntry> entry) {
+    public void replay(String traceId, Consumer<RedoReplayEntry> entry) {
         CountDownLatch done = new CountDownLatch(1);
         AtomicReference<Throwable> failed = new AtomicReference<>();
-        client.replay(RedoReplayRequest.getDefaultInstance(),
+        client.replay(RedoReplayRequest.newBuilder().setTraceId(traceId).build(),
                 new StreamObserver<RedoReplayEntry>() {
                     @Override
                     public void onNext(RedoReplayEntry e) {
