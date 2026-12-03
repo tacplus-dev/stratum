@@ -6,6 +6,10 @@ src: proto
 # The record store subscribes to every (spec.record) in the fleet: its generated
 # handler surface is derived from them all.
 records: all
+# Fleet-built: since its generation reads every record in the fleet (records: all),
+# a fleet builds stratum against its own merged protos and never runs a released
+# image of it (tacplus-dev/tacplus#1038; docs/USER.md, "Which services a fleet builds").
+fleet-built: true
 # The server tests exercise the record plane over letsencrypt's record
 # (LetsEncryptCert): a test-time need, not the contract.
 # letsencrypt has no release tags, so it is fetched at its head; the services it
