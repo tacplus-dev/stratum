@@ -1,0 +1,25 @@
+= init
+= thinking_tokens
+= thinking_tokens
+> Bash git diff && git log --oneline -3 && gh issue view 71 --repo tacplus-dev/stratum --json state,title && grep -n "tacplus" tacplus.yaml | head
+< diff --git a/PROVENANCE.md b/PROVENANCE.md index f610b59..f61086e 100644 --- a/PROVENANCE.md +++ b/PROVENANCE.md @@ -12,4 +12,4 @@ copy runs the launch fleet unchanged; new-design changes land here. Stratum stay  Divergences: headers in tacplus.yaml (Jody Scott, Apache-2.0; LICENSE added); `src: pro...
+#71 is closed. Commit and land.
+> Bash git add PROVENANCE.md && git commit -q -m "PROVENANCE.md: ported through SeaBeam 6cb0d4fb (#5)  The four SeaBeam commits after 864f70f2 are already covered here (3678f2ab duplicates 5e9a666 and its test is gone; 42c91fe8 is a merge of it; eb0b8d37 and 6cb0d4fb are carried by the archive copy and res...
+< 2314331
+> Bash git log --oneline -2; cat /tmp/land5.log
+< 4cf7373 PROVENANCE.md: ported through SeaBeam 6cb0d4fb (#5) a70ab34 Merge pull request #68 from tacplus-dev/looper/mr-stratum-62 [2026-12-03T03:39:31Z] the gates full (no gates.yaml) on your commits rebased onto main-green 849057b, the last main the rolling check found green: a local build on this l...
+= thinking_tokens
+= thinking_tokens
+> Monitor until ! kill -0 2314331 2>/dev/null; do sleep 30; done; tail -20 /tmp/land5.log
+< <tool_use_error>InputValidationError: Monitor failed due to the following issue: The required parameter `description` is missing  This tool's schema was not sent to the API — it was not in the discovered-tool set derived from message history. Without the schema in your prompt, typed parameters (arra...
+> Bash for i in $(seq 1 19); do kill -0 2314331 2>/dev/null || break; sleep 30; done; tail -5 /tmp/land5.log
+= task_started
+= task_notification
+< [2026-12-03T03:39:31Z] the gates full (no gates.yaml) on your commits rebased onto main-green 849057b, the last main the rolling check found green: a local build on this looper VM before the merge request opens (looper#250)
+> Bash for i in $(seq 1 19); do kill -0 2314331 2>/dev/null || break; sleep 30; done; tail -5 /tmp/land5.log; kill -0 2314331 2>/dev/null && echo RUNNING
+= task_started
+= task_notification
+< [2026-12-03T03:39:31Z] the gates full (no gates.yaml) on your commits rebased onto main-green 849057b, the last main the rolling check found green: a local build on this looper VM before the merge request opens (looper#250) RUNNING
+You've hit your weekly limit · resets Dec 6, 3am (UTC)
+= success: You've hit your weekly limit · resets Dec 6, 3am (UTC)
+= usage: {"claude-opus-5-5":{"inputTokens":12,"outputTokens":1268,"cacheReadInputTokens":153621,"cacheCreationInputTokens":16803,"webSearchRequests":0,"costUSD":0.19055619999999998,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":146,"canonicalModel":"claude-opus-5-5","provider":"firstParty","costBasis":"list"}}
