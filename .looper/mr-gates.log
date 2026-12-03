@@ -1,0 +1,4 @@
+the local build of stratum 96158a8, the gates full on base 849057b, in the build image it pins, on this looper VM: its full log is /var/lib/looper-cache/work/stratum/runs/20261203T033906Z-issue-45/builds/20261203T033955Z-68782086.log
+it is waiting for a build slot: all 2 of this looper VM's (LOOPER_VM_BUILDS) are taken: fleet-seatrials#129 3f60617, redo#1 ccd5059
+[2026-12-03T03:49:56Z] waiting for the local build's verdict: running since 10m
+[2026-12-03T03:59:56Z] waiting for the local build's verdict: running since 20m

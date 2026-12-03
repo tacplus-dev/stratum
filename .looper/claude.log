@@ -1,0 +1,45 @@
+= init
+> Bash cd /var/lib/looper-cache/work/stratum/issues/45; git status; git log --oneline -5; git diff --stat HEAD; grep -n '<<<<<<<\|>>>>>>>\|=======' STATE.md; /usr/local/bin/repo-looper --repo stratum --issue-text 71 | tail -30
+< On branch looper/stratum-45 Your branch is ahead of 'origin/main-green' by 3 commits.   (use "git push" to publish your local commits)  Changes not staged for commit:   (use "git add <file>..." to update what will be committed)   (use "git restore <file>..." to discard changes in working directory) ...
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/stratum/issues/45; head -40 STATE.md; git diff Dockerfile PROPOSALS.md; git diff security-baseline.json | head -30; cat server/src/test/java/com/github/tacplusdev/stratum/ReleaseImageBaseDigestTest.java
+< <persisted-output> Output too large (33.4KB). Full output saved to: /var/lib/looper-cache/work/stratum/homes/looper-45/.claude/projects/-var-lib-looper-cache-work-stratum-issues-45/7236d5d3-961a-4bb7-8b09-0d72785337c1/tool-results/bu2w9tcl7.txt  Preview (first 2KB): # State: stratum  Overwritten to ...
+> Bash cd /var/lib/looper-cache/work/stratum/issues/45; sed -n 5,16p STATE.md | cut -c1-400; git diff Dockerfile PROPOSALS.md
+< <<<<<<< HEAD - **Version / line:** main is the 0.2 line (#26, a feature, the next minor: v0.2.0); the 0.1 line is v0.1.0 (a source tag on green main, 2026-11-07) and its patches on `release/0.1`. tacplus floor 2.6, pinned at exactly 2.6.17 in `tacplus.lock` (build image `ghcr.io/tacplus-dev/tacplus/...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/stratum/issues/45; git show 8b59216 --stat 2>/dev/null | head; git diff 8b59216~1 8b59216 2>/dev/null | grep '^[+-]' | cut -c1-600 | head; git checkout origin/main -- STATE.md; git status --short; curl -sI -H 'Accept: application/vnd.oci.image.index.v1+json,application/...
+< commit 8b592160cfe9f267dcfd086d6b4746e7ecd10803 Author: stratum looper (#45) <looper-45@users.noreply.github.com> Date:   Wed Dec 2 19:45:11 2026 +0000      STATE.md: the release base is pinned by tag and digest (#45)          Co-Authored-By: Claude <noreply@anthropic.com>   STATE.md | 2 +-  1 file ...
+Digest still current. Let me see what the STATE line changed, to reapply it on main's text.
+> Bash cd /var/lib/looper-cache/work/stratum/issues/45; git diff --word-diff 8b59216~1 8b59216 | grep -o '\[-.*-\]\|{+.*+}' | head; grep -o 'base image[^.]*\.\|distroless[^.;]*' STATE.md | head
+< {+on the distroless base pinned as `:latest@sha256:` (`ReleaseImageBaseDigestTest` fails on any `FROM` without its tag and digest, #40, #45),+}
+> Bash cd /var/lib/looper-cache/work/stratum/issues/45; git show 8b59216 | grep '^+' | grep -o '.\{200\}on the distroless base pinned.\{150\}'; grep -n 'Released / deployed' STATE.md | cut -c1-20
+< before it, are then published by its `publish` dispatch from main); the release image runs under tacplus-dev/launcher v0.1.0, fetched by the Dockerfile and checked against its pinned sha256 per arch, on the distroless base pinned as `:latest@sha256:` (`ReleaseImageBaseDigestTest` fails on any `FROM`...
+> Bash cd /var/lib/looper-cache/work/stratum/issues/45; grep -c 'checked against its pinned sha256 per arch, its health probe\|checked against its pinned sha256 per arch, on the distroless' STATE.md; grep -o 'checked against its pinned sha256 per arch.\{60\}' STATE.md
+< 1 checked against its pinned sha256 per arch, its health probe on the plaintext port 8444 (#16; its back
+Commit the fix first, then STATE.md alone.
+> Bash cd /var/lib/looper-cache/work/stratum/issues/45; git add Dockerfile PROPOSALS.md security-baseline.json server/src/test/java/com/github/tacplusdev/stratum/ReleaseImageBaseDigestTest.java && git commit -q -F - <<'EOF' Pin the release image base by tag and digest (#45)  A floating FROM lets a rebuild ...
+< 9e49fb6 STATE.md: the release base is pinned by tag and digest (#45) f111894 Pin the release image base by tag and digest (#45) a70ab34 Merge pull request #68 from tacplus-dev/looper/mr-stratum-62  Dockerfile                                         |  15 ++-  PROPOSALS.md                            ...
+> Bash cd /var/lib/looper-cache/work/stratum/issues/45; /usr/local/bin/repo-looper --repo stratum --issue 45 --checkpoint "Conflict resolved (STATE.md from main, #45 line re-applied); fix f111894 + STATE 9e49fb6 on a70ab34; digest re-read 2026-12-03, unchanged. Left: --land; after merge no patch from main ...
+< [2026-12-03T03:39:54Z] checkpoint of #45 (a step) pushed to looper/stratum-45:  7 files changed, 420 insertions(+), 70 deletions(-) 2476169
+> Bash cd /var/lib/looper-cache/work/stratum/issues/45; /usr/local/bin/looper-trace check 2>&1 | tail -5; sleep 60; tail -5 /tmp/land45.log
+= task_started
+= task_notification
+< looper-trace: /var/lib/looper-cache/work/stratum/issues/45 not checked: 49 Java files: read their handlers yourself verdict: pass (0 handlers, 0 findings) [2026-12-03T03:39:55Z] the gates full (no gates.yaml) on your commits rebased onto main-green 849057b, the last main the rolling check found gree...
+= thinking_tokens
+= thinking_tokens
+> Bash for i in $(seq 1 19); do kill -0 2476169 2>/dev/null || break; sleep 30; done; tail -8 /tmp/land45.log
+= task_started
+= task_notification
+< [2026-12-03T03:39:55Z] the gates full (no gates.yaml) on your commits rebased onto main-green 849057b, the last main the rolling check found green: a local build on this looper VM before the merge request opens (looper#250)
+= thinking_tokens
+= thinking_tokens
+> Bash for i in $(seq 1 19); do kill -0 2476169 2>/dev/null || break; sleep 30; done; tail -8 /tmp/land45.log
+= task_started
+= task_notification
+< [2026-12-03T03:39:55Z] the gates full (no gates.yaml) on your commits rebased onto main-green 849057b, the last main the rolling check found green: a local build on this looper VM before the merge request opens (looper#250)
+You've hit your weekly limit · resets Dec 6, 3am (UTC)
+= success: You've hit your weekly limit · resets Dec 6, 3am (UTC)
+= usage: {"claude-opus-5-5":{"inputTokens":24,"outputTokens":3125,"cacheReadInputTokens":407416,"cacheCreationInputTokens":27006,"webSearchRequests":0,"costUSD":0.3601271999999999,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":590,"canonicalModel":"claude-opus-5-5","provider":"firstParty","costBasis":"list"}}
