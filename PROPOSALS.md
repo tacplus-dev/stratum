@@ -238,6 +238,10 @@ the looper then marks it `promoted` or `declined` here with the date.
   red again with no change here. letsencrypt should cut releases, so that stratum can name `letsencrypt@X.Y`.
   For the long term, tacplus could resolve a depends at the newest tag whose floor the running compiler
   meets, not at its head (#67's option 2). That change would cover every release line in the fleet, so it needs a tacplus issue.
+  A line pin doesn't hold either (2026-12-02, #73): oauth moved its 0.2 line's floor to 2.7 in the patch 0.2.1
+  (oauth#39), so `oauth@0.2` resolved past 2.6 and the gates went red again with no change here. stratum
+  now names `oauth@0.1`. Resolving by floor would also cover this case. Without it, either a service moves
+  its floor only on a new minor, or stratum moves to the 2.7 line.
 
 ## Promoted / declined
 
