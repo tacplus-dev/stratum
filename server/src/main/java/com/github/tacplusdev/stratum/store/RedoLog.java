@@ -31,10 +31,12 @@ public interface RedoLog {
      * Streams the tenant's log, snapshot first and then the tail, to
      * {@code entry}, and returns once it has all been delivered.
      *
+     * @param traceId the trace_id of the write that caused this replay, carried
+     *        on the replay request; "" for a replay no request causes
      * @throws RuntimeException when the log cannot be read; nothing replayed
      *         so far may be taken for the whole log
      */
-    void replay(Consumer<RedoReplayEntry> entry);
+    void replay(String traceId, Consumer<RedoReplayEntry> entry);
 
     /**
      * Drops the append stream: every append still waiting for its ack fails,

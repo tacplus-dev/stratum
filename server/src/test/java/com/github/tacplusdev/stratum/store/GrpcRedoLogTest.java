@@ -46,7 +46,7 @@ import com.github.tacplusdev.stratum.model.types.sys.spec.Spec.Durability;
  * GrpcRedoLog through the generated client, against a fake redo on loopback:
  * the redo is a {@code /system} service (tacplus-dev/tacplus#258, #54), so
  * neither the append nor the replay names a tenant, in its message or as the
- * call's route tenant.
+ * call's route tenant; each carries the trace_id it is given (stratum#29).
  */
 class GrpcRedoLogTest {
 
@@ -140,22 +140,25 @@ class GrpcRedoLogTest {
                 .addChanges(RedoChange.newBuilder().setRecordType("t")
                         .setKey(RedoKey.newBuilder().setStringKey("k")).setOp(RedoOp.REDO_OP_PUT))
                 .setDurability(Durability.DURABILITY_LOCAL)
+                .setTraceId("t-1")
                 .build()).get(5, TimeUnit.SECONDS);
 
         assertEquals(1, redo.appends.size());
         // The redo reads the tenant off the caller's identity: the contract
         // reserves the field that named one (tacplus#258).
         assertNull(RedoAppend.getDescriptor().findFieldByName("tenant"));
+        assertEquals("t-1", redo.appends.get(0).getTraceId(), "the append carries its write's trace_id");
         assertEquals(Set.of("Append:"), Set.copyOf(recorder.routes), "a /system call is routed to no tenant");
     }
 
     @Test
     void replayNamesNoTenant() {
         List<RedoReplayEntry> entries = new ArrayList<>();
-        log.replay(entries::add);
+        log.replay("t-1", entries::add);
 
         assertEquals(1, entries.size());
-        assertEquals(List.of(RedoReplayRequest.getDefaultInstance()), redo.replays);
+        assertEquals(List.of(RedoReplayRequest.newBuilder().setTraceId("t-1").build()), redo.replays,
+                "the replay carries the trace_id of the write that caused it, and no tenant");
         assertNull(RedoReplayRequest.getDescriptor().findFieldByName("tenant"));
         assertEquals(Set.of("Replay:"), Set.copyOf(recorder.routes), "a /system call is routed to no tenant");
     }

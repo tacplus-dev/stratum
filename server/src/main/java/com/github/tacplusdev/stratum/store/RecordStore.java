@@ -253,6 +253,12 @@ public final class RecordStore {
      * @throws ProtoException UNAVAILABLE when the redo cannot be replayed
      */
     public void catchUp() throws ProtoException {
+        // trace: unrelated: a start's or the keeper's replay, which no request causes
+        catchUp("");
+    }
+
+    /** {@link #catchUp()} for the write whose {@code traceId} found the store out of sync. */
+    private void catchUp(String traceId) throws ProtoException {
         if (!isSequencer() || inSync) {
             return;
         }
@@ -261,13 +267,13 @@ public final class RecordStore {
             if (!isSequencer() || inSync) {
                 return;
             }
-            replayLocked();
+            replayLocked(traceId);
         } finally {
             gate.writeLock().unlock();
         }
     }
 
-    private void replayLocked() throws ProtoException {
+    private void replayLocked(String traceId) throws ProtoException {
         long applied = meta.getOrDefault(APPLIED_SEQ, 0L);
         long lastRevision = meta.getOrDefault(LAST_REVISION, 0L);
         boolean fresh = applied == 0 && !readable();
@@ -275,7 +281,7 @@ public final class RecordStore {
         Replay r = new Replay(applied, fresh);
         long started = System.currentTimeMillis();
         try {
-            redo.replay(r::entry);
+            redo.replay(traceId, r::entry);
             r.end();
         } catch (RuntimeException e) {
             throw new ProtoException(ProtoException.UNAVAILABLE,
@@ -470,7 +476,7 @@ public final class RecordStore {
             owed = higher(higher(owed, op.durability), op.type.durability());
         }
 
-        catchUp();
+        catchUp(request.getTraceId());
         gate.readLock().lock();
         try {
             if (!inSync || !isSequencer()) {
@@ -478,7 +484,7 @@ public final class RecordStore {
                         "the record store is not in sync with the redo service; retry");
             }
             try (EntryLocks.Hold held = locks.lockEntries(entries)) {
-                return commit(ops, owed);
+                return commit(ops, owed, request.getTraceId());
             }
         } finally {
             gate.readLock().unlock();
@@ -492,8 +498,9 @@ public final class RecordStore {
         return b.getNumber() > a.getNumber() ? b : a;
     }
 
-    /** Steps 2-5 of a write, with every entry it touches locked. */
-    private Query.RecordApplyResponse commit(List<WriteOp> ops, Durability owed) throws ProtoException {
+    /** Steps 2-5 of a write, with every entry it touches locked; its append carries the write's {@code traceId}. */
+    private Query.RecordApplyResponse commit(List<WriteOp> ops, Durability owed, String traceId)
+            throws ProtoException {
         List<Message> stored = new ArrayList<>(ops.size());
         for (int i = 0; i < ops.size(); i++) {
             WriteOp op = ops.get(i);
@@ -532,6 +539,7 @@ public final class RecordStore {
                         .setSeq(seq)
                         .addAllChanges(redoChanges)
                         .setDurability(owed)
+                        .setTraceId(traceId)
                         .build());
             } else {
                 acked = CompletableFuture.completedFuture(null);
