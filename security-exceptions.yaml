@@ -6,47 +6,105 @@
 #
 # The jackson shaded in Hazelcast 5.7.0 (#28): jackson-core and -databind 2.21.2
 # and 3.1.2, as com.hazelcast.shaded.*, which the job finds in
-# server/target/stratum.jar (looper#147). Decided by Jody (hub, on #28); the
+# server/target/stratum.jar and in model/target/stratum-model-1.2.0-SNAPSHOT.jar,
+# which shades Hazelcast too (looper#147). Decided by Jody (hub, on #28); the
 # reasoning is in decisions/2026-11-03-shaded-jackson-in-hazelcast.md, and
-# ShadedJacksonReachabilityTest fails if it changes. The same entries, scoped by
-# purl, are in .trivyignore.yaml for `just audit-jar`: change both together.
-# They do not cover the unshaded jackson 2.18.12 (the jackson-bom pin, #8).
+# ShadedJacksonReachabilityTest fails if it changes. Accepted until 2026-12-03,
+# renewed to 2026-12-15 on 2026-12-07 by the project looper (#78) under Jody's
+# standing rule of 2026-11-20 (short, scoped exceptions for blocking findings
+# with no fixed image to pin and no reachable path): Hazelcast 5.7.0 is still the
+# latest release (GitHub and Maven Central, 2026-12-07), none re-shades jackson
+# >= 2.21.7 / 3.1.7 (hazelcast/hazelcast#26597 is open), and the reachability
+# test still passes. Each entry is scoped by where to one of the two jars the
+# job reports it in, so the id is accepted nowhere else. When a fixed Hazelcast
+# ships, bump hazelcast.version and delete these entries. The same entries,
+# scoped by purl, are in .trivyignore.yaml for `just audit-jar`: change both
+# together. They do not cover the unshaded jackson 2.18.12 (the jackson-bom pin,
+# #8).
 
 exceptions:
   # jackson-core
   - id: CVE-2026-68494
+    where: server/target/stratum.jar
     reason: "Only jackson-core 2.21.2 and 3.1.2 shaded in Hazelcast 5.7.0 (com.hazelcast.shaded.*). In the non-blocking (async) parser: 2.21.2 is dead code, and Hazelcast creates no non-blocking parser from 3.1.2 (#28)."
-    decided_by: jodydadescott
-    expires: 2026-12-03
+    decided_by: "jodydadescott (tacplus-dev/stratum#28, 2026-11-03); renewed to 2026-12-15 by the project looper (tacplus-dev/stratum#78, 2026-12-07) under Jody's standing rule of 2026-11-20"
+    expires: 2026-12-15
+  - id: CVE-2026-68494
+    where: model/target/stratum-model-1.2.0-SNAPSHOT.jar
+    reason: "Only jackson-core 2.21.2 and 3.1.2 shaded in Hazelcast 5.7.0 (com.hazelcast.shaded.*). In the non-blocking (async) parser: 2.21.2 is dead code, and Hazelcast creates no non-blocking parser from 3.1.2 (#28)."
+    decided_by: "jodydadescott (tacplus-dev/stratum#28, 2026-11-03); renewed to 2026-12-15 by the project looper (tacplus-dev/stratum#78, 2026-12-07) under Jody's standing rule of 2026-11-20"
+    expires: 2026-12-15
   - id: CVE-2026-89407
+    where: server/target/stratum.jar
     reason: "Only jackson-core 2.21.2 and 3.1.2 shaded in Hazelcast 5.7.0 (com.hazelcast.shaded.*). In NumberInput.looksLikeValidNumber, reached through databind's string-to-number coercion: nothing references either databind, and nothing outside it calls that method (#28)."
-    decided_by: jodydadescott
-    expires: 2026-12-03
+    decided_by: "jodydadescott (tacplus-dev/stratum#28, 2026-11-03); renewed to 2026-12-15 by the project looper (tacplus-dev/stratum#78, 2026-12-07) under Jody's standing rule of 2026-11-20"
+    expires: 2026-12-15
+  - id: CVE-2026-89407
+    where: model/target/stratum-model-1.2.0-SNAPSHOT.jar
+    reason: "Only jackson-core 2.21.2 and 3.1.2 shaded in Hazelcast 5.7.0 (com.hazelcast.shaded.*). In NumberInput.looksLikeValidNumber, reached through databind's string-to-number coercion: nothing references either databind, and nothing outside it calls that method (#28)."
+    decided_by: "jodydadescott (tacplus-dev/stratum#28, 2026-11-03); renewed to 2026-12-15 by the project looper (tacplus-dev/stratum#78, 2026-12-07) under Jody's standing rule of 2026-11-20"
+    expires: 2026-12-15
   - id: CVE-2026-89425
+    where: server/target/stratum.jar
     reason: "Only jackson-core 2.21.2 and 3.1.2 shaded in Hazelcast 5.7.0 (com.hazelcast.shaded.*). In UTF8DataInputJsonParser, created only by createParser(DataInput): 2.21.2 is dead code, and Hazelcast parses only byte[], String, Reader and InputStream with 3.1.2 (#28)."
-    decided_by: jodydadescott
-    expires: 2026-12-03
+    decided_by: "jodydadescott (tacplus-dev/stratum#28, 2026-11-03); renewed to 2026-12-15 by the project looper (tacplus-dev/stratum#78, 2026-12-07) under Jody's standing rule of 2026-11-20"
+    expires: 2026-12-15
+  - id: CVE-2026-89425
+    where: model/target/stratum-model-1.2.0-SNAPSHOT.jar
+    reason: "Only jackson-core 2.21.2 and 3.1.2 shaded in Hazelcast 5.7.0 (com.hazelcast.shaded.*). In UTF8DataInputJsonParser, created only by createParser(DataInput): 2.21.2 is dead code, and Hazelcast parses only byte[], String, Reader and InputStream with 3.1.2 (#28)."
+    decided_by: "jodydadescott (tacplus-dev/stratum#28, 2026-11-03); renewed to 2026-12-15 by the project looper (tacplus-dev/stratum#78, 2026-12-07) under Jody's standing rule of 2026-11-20"
+    expires: 2026-12-15
   # jackson-databind
   - id: CVE-2026-54512
+    where: server/target/stratum.jar
     reason: "Only jackson-databind 2.21.2 and 3.1.2 shaded in Hazelcast 5.7.0 (com.hazelcast.shaded.*), where no class outside the databind references it: dead code (#28)."
-    decided_by: jodydadescott
-    expires: 2026-12-03
+    decided_by: "jodydadescott (tacplus-dev/stratum#28, 2026-11-03); renewed to 2026-12-15 by the project looper (tacplus-dev/stratum#78, 2026-12-07) under Jody's standing rule of 2026-11-20"
+    expires: 2026-12-15
+  - id: CVE-2026-54512
+    where: model/target/stratum-model-1.2.0-SNAPSHOT.jar
+    reason: "Only jackson-databind 2.21.2 and 3.1.2 shaded in Hazelcast 5.7.0 (com.hazelcast.shaded.*), where no class outside the databind references it: dead code (#28)."
+    decided_by: "jodydadescott (tacplus-dev/stratum#28, 2026-11-03); renewed to 2026-12-15 by the project looper (tacplus-dev/stratum#78, 2026-12-07) under Jody's standing rule of 2026-11-20"
+    expires: 2026-12-15
   - id: CVE-2026-54513
+    where: server/target/stratum.jar
     reason: "Only jackson-databind 2.21.2 and 3.1.2 shaded in Hazelcast 5.7.0 (com.hazelcast.shaded.*), where no class outside the databind references it: dead code (#28)."
-    decided_by: jodydadescott
-    expires: 2026-12-03
+    decided_by: "jodydadescott (tacplus-dev/stratum#28, 2026-11-03); renewed to 2026-12-15 by the project looper (tacplus-dev/stratum#78, 2026-12-07) under Jody's standing rule of 2026-11-20"
+    expires: 2026-12-15
+  - id: CVE-2026-54513
+    where: model/target/stratum-model-1.2.0-SNAPSHOT.jar
+    reason: "Only jackson-databind 2.21.2 and 3.1.2 shaded in Hazelcast 5.7.0 (com.hazelcast.shaded.*), where no class outside the databind references it: dead code (#28)."
+    decided_by: "jodydadescott (tacplus-dev/stratum#28, 2026-11-03); renewed to 2026-12-15 by the project looper (tacplus-dev/stratum#78, 2026-12-07) under Jody's standing rule of 2026-11-20"
+    expires: 2026-12-15
   - id: CVE-2026-68497
+    where: server/target/stratum.jar
     reason: "Only jackson-databind 2.21.2 and 3.1.2 shaded in Hazelcast 5.7.0 (com.hazelcast.shaded.*), where no class outside the databind references it: dead code (#28)."
-    decided_by: jodydadescott
-    expires: 2026-12-03
+    decided_by: "jodydadescott (tacplus-dev/stratum#28, 2026-11-03); renewed to 2026-12-15 by the project looper (tacplus-dev/stratum#78, 2026-12-07) under Jody's standing rule of 2026-11-20"
+    expires: 2026-12-15
+  - id: CVE-2026-68497
+    where: model/target/stratum-model-1.2.0-SNAPSHOT.jar
+    reason: "Only jackson-databind 2.21.2 and 3.1.2 shaded in Hazelcast 5.7.0 (com.hazelcast.shaded.*), where no class outside the databind references it: dead code (#28)."
+    decided_by: "jodydadescott (tacplus-dev/stratum#28, 2026-11-03); renewed to 2026-12-15 by the project looper (tacplus-dev/stratum#78, 2026-12-07) under Jody's standing rule of 2026-11-20"
+    expires: 2026-12-15
   - id: CVE-2026-91776
+    where: server/target/stratum.jar
     reason: "Only jackson-databind 2.21.2 and 3.1.2 shaded in Hazelcast 5.7.0 (com.hazelcast.shaded.*), where no class outside the databind references it: dead code (#28)."
-    decided_by: jodydadescott
-    expires: 2026-12-03
+    decided_by: "jodydadescott (tacplus-dev/stratum#28, 2026-11-03); renewed to 2026-12-15 by the project looper (tacplus-dev/stratum#78, 2026-12-07) under Jody's standing rule of 2026-11-20"
+    expires: 2026-12-15
+  - id: CVE-2026-91776
+    where: model/target/stratum-model-1.2.0-SNAPSHOT.jar
+    reason: "Only jackson-databind 2.21.2 and 3.1.2 shaded in Hazelcast 5.7.0 (com.hazelcast.shaded.*), where no class outside the databind references it: dead code (#28)."
+    decided_by: "jodydadescott (tacplus-dev/stratum#28, 2026-11-03); renewed to 2026-12-15 by the project looper (tacplus-dev/stratum#78, 2026-12-07) under Jody's standing rule of 2026-11-20"
+    expires: 2026-12-15
   - id: CVE-2026-91777
+    where: server/target/stratum.jar
     reason: "Only jackson-databind 2.21.2 and 3.1.2 shaded in Hazelcast 5.7.0 (com.hazelcast.shaded.*), where no class outside the databind references it: dead code (#28)."
-    decided_by: jodydadescott
-    expires: 2026-12-03
+    decided_by: "jodydadescott (tacplus-dev/stratum#28, 2026-11-03); renewed to 2026-12-15 by the project looper (tacplus-dev/stratum#78, 2026-12-07) under Jody's standing rule of 2026-11-20"
+    expires: 2026-12-15
+  - id: CVE-2026-91777
+    where: model/target/stratum-model-1.2.0-SNAPSHOT.jar
+    reason: "Only jackson-databind 2.21.2 and 3.1.2 shaded in Hazelcast 5.7.0 (com.hazelcast.shaded.*), where no class outside the databind references it: dead code (#28)."
+    decided_by: "jodydadescott (tacplus-dev/stratum#28, 2026-11-03); renewed to 2026-12-15 by the project looper (tacplus-dev/stratum#78, 2026-12-07) under Jody's standing rule of 2026-11-20"
+    expires: 2026-12-15
   # The release image (#40)
   - id: DS-0026
     where: Dockerfile

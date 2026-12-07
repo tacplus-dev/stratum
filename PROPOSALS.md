@@ -224,6 +224,13 @@ the looper then marks it `promoted` or `declined` here with the date.
   `model/target/stratum-model-1.2.0-SNAPSHOT.jar` as well as in `stratum.jar`, so a `where` on the release jar alone
   would leave the four model-jar findings of each id unaccepted. Scope the entries to both jars, or keep Hazelcast out
   of the model jar's shade. (nightly scan, 2026-11-29)
+  **Done** (#78, 2026-12-07): each entry is now one per jar, `where: server/target/stratum.jar` and
+  `where: model/target/stratum-model-1.2.0-SNAPSHOT.jar`, at the renewal to 2026-12-15.
+- **Ask Hazelcast for a release that re-shades jackson ≥ 2.21.7 / 3.1.7; bump and drop the exceptions when it
+  ships** (2026-12-07, #78): the eight shaded-jackson exceptions (#28) were renewed only to 2026-12-15, under
+  Jody's standing rule of 2026-11-20, because Hazelcast 5.7.0 is still the latest release and hazelcast/hazelcast#26597
+  is open. When a fixed release ships: bump `hazelcast.version`, delete the entries from `security-exceptions.yaml` and
+  `.trivyignore.yaml` and the test's DEAD list, and prove the security job green.
 - **Scan `ci/trivy.sh`'s trivy as CI tooling** (2026-11-29, nightly scan; tacplus-dev/looper#225, #226): the
   build's security report of 65921d5 has 0 CI-tooling findings, but `ci/trivy.sh` installs trivy 0.76.2, the
   newest release (2026-11-05), for `just audit-jar` and `ci/gates.sh`'s `TRIVY_BIN`. `govulncheck -mode=binary` on

@@ -49,3 +49,4 @@ Append-only: add entries at the end, never edit or remove one (CI enforces it). 
 - 2026-12-01 looper issue The release build of release/0.1 is red at ecab0b2 (#61)
 - 2026-12-02 looper issue main is red, no change caused it: full red on main-green c8d83b5 too (#69)
 - 2026-12-02 looper release v0.2.7 (https://github.com/tacplus-dev/stratum/releases/tag/v0.2.7)
+- 2026-12-07 looper issue The 8 Hazelcast-shaded jackson exceptions (#28) expired 2026-12-03, failing every build's security job: renewed to 2026-12-15 under Jody's standing rule of 2026-11-20, scoped by where to stratum.jar and the model jar; Hazelcast 5.7.0 is still the latest (#78)
