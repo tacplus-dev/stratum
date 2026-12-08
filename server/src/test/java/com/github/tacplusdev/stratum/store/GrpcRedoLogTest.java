@@ -49,6 +49,10 @@ import com.github.tacplusdev.stratum.model.types.sys.spec.Spec.Durability;
  * call's route tenant; each carries the trace_id it is given (stratum#29).
  */
 class GrpcRedoLogTest {
+    // A well-formed trace_id (tacplus #265: 22 base64url characters, not of low
+    // entropy), as the generated validation of every request demands.
+    private static final String TRACE = "Qm3xV7pLz9KwR2tYbN8sD4";
+
 
     /** A fake redo: records what it receives, acks each append LOCAL, replays one entry. */
     private static final class FakeRedo extends RedoGrpc.RedoImplBase {
@@ -140,24 +144,24 @@ class GrpcRedoLogTest {
                 .addChanges(RedoChange.newBuilder().setRecordType("t")
                         .setKey(RedoKey.newBuilder().setStringKey("k")).setOp(RedoOp.REDO_OP_PUT))
                 .setDurability(Durability.DURABILITY_LOCAL)
-                .setTraceId("t-1")
+                .setTraceId(TRACE)
                 .build()).get(5, TimeUnit.SECONDS);
 
         assertEquals(1, redo.appends.size());
         // The redo reads the tenant off the caller's identity: the contract
         // reserves the field that named one (tacplus#258).
         assertNull(RedoAppend.getDescriptor().findFieldByName("tenant"));
-        assertEquals("t-1", redo.appends.get(0).getTraceId(), "the append carries its write's trace_id");
+        assertEquals(TRACE, redo.appends.get(0).getTraceId(), "the append carries its write's trace_id");
         assertEquals(Set.of("Append:"), Set.copyOf(recorder.routes), "a /system call is routed to no tenant");
     }
 
     @Test
     void replayNamesNoTenant() {
         List<RedoReplayEntry> entries = new ArrayList<>();
-        log.replay("t-1", entries::add);
+        log.replay(TRACE, entries::add);
 
         assertEquals(1, entries.size());
-        assertEquals(List.of(RedoReplayRequest.newBuilder().setTraceId("t-1").build()), redo.replays,
+        assertEquals(List.of(RedoReplayRequest.newBuilder().setTraceId(TRACE).build()), redo.replays,
                 "the replay carries the trace_id of the write that caused it, and no tenant");
         assertNull(RedoReplayRequest.getDescriptor().findFieldByName("tenant"));
         assertEquals(Set.of("Replay:"), Set.copyOf(recorder.routes), "a /system call is routed to no tenant");
