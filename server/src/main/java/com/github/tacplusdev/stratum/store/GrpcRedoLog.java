@@ -11,6 +11,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 import org.slf4j.Logger;
@@ -170,7 +171,7 @@ public final class GrpcRedoLog implements RedoLog {
         AtomicReference<Throwable> failed = new AtomicReference<>();
         // Guards entry and abandoned: once replay has given up, no late entry
         // reaches the consumer, which the next replay starts over.
-        Object lock = new Object();
+        ReentrantLock lock = new ReentrantLock();
         AtomicBoolean abandoned = new AtomicBoolean();
         AtomicLong lastProgress = new AtomicLong(System.nanoTime());
         // The call runs in a Context of its own, so giving up cancels it (every
@@ -182,7 +183,8 @@ public final class GrpcRedoLog implements RedoLog {
                         @Override
                         public void onNext(RedoReplayEntry e) {
                             lastProgress.set(System.nanoTime());
-                            synchronized (lock) {
+                            lock.lock();
+                            try {
                                 if (!abandoned.get() && failed.get() == null) {
                                     try {
                                         entry.accept(e);
@@ -190,6 +192,8 @@ public final class GrpcRedoLog implements RedoLog {
                                         failed.compareAndSet(null, ex);
                                     }
                                 }
+                            } finally {
+                                lock.unlock();
                             }
                             // Applying the entry is progress too, however long it took.
                             lastProgress.set(System.nanoTime());
@@ -209,8 +213,11 @@ public final class GrpcRedoLog implements RedoLog {
             awaitProgress(done, lastProgress, lock, abandoned);
         } finally {
             // Ends the call however replay leaves: done, stalled, interrupted or thrown.
-            synchronized (lock) {
+            lock.lock();
+            try {
                 abandoned.set(true);
+            } finally {
+                lock.unlock();
             }
             call.cancel(null);
         }
@@ -227,7 +234,7 @@ public final class GrpcRedoLog implements RedoLog {
      * of sync) retries. Not a total deadline: a large tenant replays for as
      * long as its entries keep coming.
      */
-    private void awaitProgress(CountDownLatch done, AtomicLong lastProgress, Object lock, AtomicBoolean abandoned) {
+    private void awaitProgress(CountDownLatch done, AtomicLong lastProgress, ReentrantLock lock, AtomicBoolean abandoned) {
         long idleNanos = replayIdleTimeout.toNanos();
         try {
             while (true) {
@@ -238,7 +245,8 @@ public final class GrpcRedoLog implements RedoLog {
                     }
                     continue;
                 }
-                synchronized (lock) {
+                lock.lock();
+                try {
                     // An entry may have arrived, or the stream ended, while this
                     // thread waited for the lock.
                     if (done.getCount() == 0) {
@@ -248,6 +256,8 @@ public final class GrpcRedoLog implements RedoLog {
                         continue;
                     }
                     abandoned.set(true);
+                } finally {
+                    lock.unlock();
                 }
                 log.warn("redo replay made no progress for {} ms; cancelling it", replayIdleTimeout.toMillis());
                 throw Status.UNAVAILABLE.withDescription("the redo replay made no progress for "
