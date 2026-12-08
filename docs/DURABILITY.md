@@ -84,8 +84,10 @@ can answer `ABORTED`. A caller that retries should read the entry back when that
 
 Writes owed LOCAL or REMOTE are refused (UNAVAILABLE). After a failed ack the sequencer drops its append
 stream and marks itself out of sync; it does not write again until it has replayed. The keeper thread in
-`StratumHandler` retries the replay with backoff (1 s, doubling to 30 s). Reads of what is already in
-memory keep working. MEMORY writes are refused too while the sequencer is out of sync.
+`StratumHandler` retries the replay with backoff (1 s, doubling to 30 s). A replay that receives no entry for
+60 s (`GrpcRedoLog.REPLAY_IDLE_TIMEOUT`, reset by every entry, not a total deadline) is cancelled and fails
+UNAVAILABLE, so a stalled redo stream never holds the store's write gate: the keeper retries it (#81).
+Reads of what is already in memory keep working. MEMORY writes are refused too while the sequencer is out of sync.
 
 ## Start: replay
 

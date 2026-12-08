@@ -2,16 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.github.tacplusdev.stratum.store;
 
+import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 
@@ -45,13 +50,34 @@ public final class GrpcRedoLog implements RedoLog {
         }
     }
 
+    /**
+     * How long a replay may go without an entry before it is a stall (#81):
+     * cancelled and failed, so recovery retries. The longest legitimate pause
+     * is the redo's: a replay opens under the tenant's log lock, which a
+     * compaction holds while it rewrites the snapshot whole (write, fsync,
+     * rename), and the generated client gives any single redo call 30 s
+     * (RedoGrpcClient's default timeout) while a write waits at most
+     * {@code write_ack_timeout_ms} (10 s by default) for the same log. A leg
+     * rotation is make-before-break, so it adds no pause. Twice the client's
+     * 30 s, then. A constant, not a Config field: a proto change cannot be
+     * generated before it is on main (tacplus#205).
+     */
+    static final Duration REPLAY_IDLE_TIMEOUT = Duration.ofSeconds(60);
+
     private final RedoGrpcClient client;
+    private final Duration replayIdleTimeout;
     private final Map<Long, Pending> pending = new ConcurrentSkipListMap<>();
     private StreamObserver<RedoAppend> stream;
     private long generation;
 
     public GrpcRedoLog(RedoGrpcClient client) {
+        this(client, REPLAY_IDLE_TIMEOUT);
+    }
+
+    /** With another replay idle timeout: for tests, which cannot wait a minute. */
+    GrpcRedoLog(RedoGrpcClient client, Duration replayIdleTimeout) {
         this.client = client;
+        this.replayIdleTimeout = replayIdleTimeout;
     }
 
     /** The level an append is owed: unset is LOCAL, the contract's default. */
@@ -142,39 +168,94 @@ public final class GrpcRedoLog implements RedoLog {
     public void replay(String traceId, Consumer<RedoReplayEntry> entry) {
         CountDownLatch done = new CountDownLatch(1);
         AtomicReference<Throwable> failed = new AtomicReference<>();
-        client.replay(RedoReplayRequest.newBuilder().setTraceId(traceId).build(),
-                new StreamObserver<RedoReplayEntry>() {
-                    @Override
-                    public void onNext(RedoReplayEntry e) {
-                        if (failed.get() == null) {
-                            try {
-                                entry.accept(e);
-                            } catch (RuntimeException ex) {
-                                failed.compareAndSet(null, ex);
-                            }
-                        }
-                    }
-
-                    @Override
-                    public void onError(Throwable t) {
-                        failed.compareAndSet(null, t);
-                        done.countDown();
-                    }
-
-                    @Override
-                    public void onCompleted() {
-                        done.countDown();
-                    }
-                });
+        // Guards entry and abandoned: once replay has given up, no late entry
+        // reaches the consumer, which the next replay starts over.
+        Object lock = new Object();
+        AtomicBoolean abandoned = new AtomicBoolean();
+        AtomicLong lastProgress = new AtomicLong(System.nanoTime());
+        // The call runs in a Context of its own, so giving up cancels it (every
+        // leg of a rotating stream too, StreamRotation) and the redo stops.
+        Context.CancellableContext call = Context.current().withCancellation();
         try {
-            done.await();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw Status.CANCELLED.withDescription("interrupted during replay").asRuntimeException();
+            call.run(() -> client.replay(RedoReplayRequest.newBuilder().setTraceId(traceId).build(),
+                    new StreamObserver<RedoReplayEntry>() {
+                        @Override
+                        public void onNext(RedoReplayEntry e) {
+                            lastProgress.set(System.nanoTime());
+                            synchronized (lock) {
+                                if (!abandoned.get() && failed.get() == null) {
+                                    try {
+                                        entry.accept(e);
+                                    } catch (RuntimeException ex) {
+                                        failed.compareAndSet(null, ex);
+                                    }
+                                }
+                            }
+                            // Applying the entry is progress too, however long it took.
+                            lastProgress.set(System.nanoTime());
+                        }
+
+                        @Override
+                        public void onError(Throwable t) {
+                            failed.compareAndSet(null, t);
+                            done.countDown();
+                        }
+
+                        @Override
+                        public void onCompleted() {
+                            done.countDown();
+                        }
+                    }));
+            awaitProgress(done, lastProgress, lock, abandoned);
+        } finally {
+            // Ends the call however replay leaves: done, stalled, interrupted or thrown.
+            synchronized (lock) {
+                abandoned.set(true);
+            }
+            call.cancel(null);
         }
         Throwable t = failed.get();
         if (t != null) {
             throw t instanceof RuntimeException ? (RuntimeException) t : new IllegalStateException(t);
+        }
+    }
+
+    /**
+     * Waits for the replay to end, as long as it makes progress: no entry for
+     * {@link #replayIdleTimeout} is a stall (#81), which fails UNAVAILABLE so
+     * the caller's recovery (the keeper, or the write that found the store out
+     * of sync) retries. Not a total deadline: a large tenant replays for as
+     * long as its entries keep coming.
+     */
+    private void awaitProgress(CountDownLatch done, AtomicLong lastProgress, Object lock, AtomicBoolean abandoned) {
+        long idleNanos = replayIdleTimeout.toNanos();
+        try {
+            while (true) {
+                long waited = System.nanoTime() - lastProgress.get();
+                if (waited < idleNanos) {
+                    if (done.await(idleNanos - waited, TimeUnit.NANOSECONDS)) {
+                        return;
+                    }
+                    continue;
+                }
+                synchronized (lock) {
+                    // An entry may have arrived, or the stream ended, while this
+                    // thread waited for the lock.
+                    if (done.getCount() == 0) {
+                        return;
+                    }
+                    if (System.nanoTime() - lastProgress.get() < idleNanos) {
+                        continue;
+                    }
+                    abandoned.set(true);
+                }
+                log.warn("redo replay made no progress for {} ms; cancelling it", replayIdleTimeout.toMillis());
+                throw Status.UNAVAILABLE.withDescription("the redo replay made no progress for "
+                        + replayIdleTimeout.toMillis() + " ms").asRuntimeException();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw Status.CANCELLED.withDescription("interrupted during replay").asRuntimeException();
         }
     }
 
