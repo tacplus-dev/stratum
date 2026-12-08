@@ -3,7 +3,9 @@
 package com.github.tacplusdev.stratum.store;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 
@@ -11,6 +13,7 @@ import io.grpc.Status;
 
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoAppend;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoChange;
+import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoOp;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoReplayEntry;
 import com.github.tacplusdev.stratum.model.types.sys.spec.Spec.Durability;
 
@@ -63,6 +66,37 @@ public final class InMemoryRedoLog implements RedoLog {
     /** Seeds a tail entry, as an earlier store would have appended it. */
     synchronized void seedTail(long seq, RedoChange... changes) {
         log.add(RedoReplayEntry.newBuilder().setSeq(seq).addAllChanges(List.of(changes)).build());
+    }
+
+    /**
+     * Folds the tail's operations up to seq {@code upto} into the snapshot, as
+     * the redo's compaction does: one PUT per live entry, at the last seq
+     * folded; an entry deleted inside the fold leaves nothing, its revision
+     * included. The redo itself never folds its newest operation; the contract
+     * (redolog.Redo Replay) does not promise that, so a test may fold it.
+     */
+    synchronized void compact(long upto) {
+        Map<List<Object>, RedoChange> live = new LinkedHashMap<>();
+        long seq = 0;
+        for (RedoReplayEntry e : snapshot) {
+            seq = Math.max(seq, e.getSeq());
+            e.getChangesList().forEach(c -> live.put(List.of(c.getRecordType(), c.getKey()), c));
+        }
+        while (!log.isEmpty() && log.get(0).getSeq() <= upto) {
+            RedoReplayEntry e = log.remove(0);
+            seq = e.getSeq();
+            for (RedoChange c : e.getChangesList()) {
+                if (c.getOp() == RedoOp.REDO_OP_DELETE) {
+                    live.remove(List.of(c.getRecordType(), c.getKey()));
+                } else {
+                    live.put(List.of(c.getRecordType(), c.getKey()), c);
+                }
+            }
+        }
+        snapshot.clear();
+        for (RedoChange c : live.values()) {
+            snapshot.add(RedoReplayEntry.newBuilder().setSeq(seq).setFromSnapshot(true).addChanges(c).build());
+        }
     }
 
     synchronized long lastSeq() {

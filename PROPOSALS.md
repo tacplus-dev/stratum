@@ -255,6 +255,14 @@ the looper then marks it `promoted` or `declined` here with the date.
   highest entry revision too (`RecordStore.revision`). Other types' watchers get 0 as their resume point, which
   replays from the start: harmless, but wrong. The same max in the generic watch, or the store recording the
   replayed revisions in the feed, would make it right for all.
+- **The revision high-water mark in the redo's snapshot** (2026-12-08, #82): stratum keeps the next revision
+  above every one issued by appending a revision floor entry (`stratum/revision-floor`) to its own log, since
+  the snapshot a compaction leaves holds only live entries and its header only a seq. The contract could carry
+  it instead: a `max_revision` on `RedoReplayEntry` (tacplus `sys/redo.proto`), which redo's `Store::compact`
+  would keep in the snapshot's header frame as the highest `RedoChange.revision` it ever folded, and Replay
+  would send on the snapshot's entries. That covers logged writes only; MEMORY writes' revisions are never in
+  the log, so stratum would still need its floor for them, or a redo `Append` of no change. Needs tacplus and
+  redo changes, so a decision.
 - **Builds still float on letsencrypt's head** (2026-12-02, #69): #69 pins kernel, eventbus, opa and oauth
   in `test-depends` to their newest lines on tacplus 2.6, because opa's head moved to 2.7 and stopped every
   `just generate`. letsencrypt, the test fixture that brings them in, has no release tags, so it is still

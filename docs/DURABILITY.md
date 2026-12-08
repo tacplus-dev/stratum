@@ -54,7 +54,8 @@ locks are plain JVM locks in the sequencer (`store/EntryLocks.java`).
 2. **Conditions.** Check every op against the stored rows. One failure refuses the whole operation and
    nothing is written.
 3. **Append.** Assign the revisions and the next seq, and append the operation to the redo at the level
-   it is owed. A MEMORY operation is not appended and takes no seq.
+   it is owed. A MEMORY operation is not appended and takes no seq, unless its revisions pass the
+   revision floor (below): then the floor alone is appended, at LOCAL, and the write waits for that ack.
 4. **Ack.** Wait for the redo's ack at that level, up to `write_ack_timeout_ms` (default 10000).
 5. **Apply.** Write the maps. Operations are applied in the order they took their seq (a ticket per
    operation), so revisions are applied in increasing order.
@@ -99,7 +100,15 @@ Until the first replay finishes, reads and writes answer UNAVAILABLE (`RecordSto
 by every generated read, write and watch). The flag lives in `stratum.meta`, so it is raised once per
 cluster lifetime and not lowered by a later takeover.
 
-Each entry's revision is restored from the log, and the next revision continues past the highest seen.
+Each entry's revision is restored from the log, and the next revision continues past the highest seen,
+which includes the log's **revision floor** (#82). Compaction keeps only live entries, so it can fold away
+the highest revision ever issued (a deleted entry's), and a MEMORY write's revision is never in the log at
+all. The floor is one more entry, `stratum/revision-floor` (a name no proto message can have, so no build
+holds it as a record type and a replay only reads its revision), that is never deleted, so compaction
+always keeps its latest PUT. The sequencer never answers a revision above the floor it has appended: a
+write whose revisions pass it carries a new floor, 1024 past them (`REVISION_FLOOR_STEP`), in its own
+append, so the floor is acked with the write, and few appends carry it. A replay resumes above the floor,
+so a restart skips at most that many revisions; revisions only ever had to increase.
 
 ### Sequencer takeover
 
@@ -193,7 +202,9 @@ that outlives its pods.
   still exclude flagged rows unless `include_deleted` is set.
 - **Revisions are store-assigned**, one int64 counter across all record types, not the redo seq. A MEMORY
   write takes a revision but no seq, and one operation takes one seq but a revision per op. The revision
-  is kept in the log (`RedoChange.revision`) so a replay restores it exactly.
+  is kept in the log (`RedoChange.revision`) so a replay restores it exactly; the counter's high-water
+  mark is kept there too, as the revision floor (above), since the redo's snapshot header carries only a
+  seq (PROPOSALS.md).
 - **MEMORY writes are per cluster lifetime.** They are not in the log, so a full restart loses them by
   definition.
 - **Point-in-time restore** is done by editing the redo log by hand.
@@ -207,6 +218,8 @@ that outlives its pods.
   replay), refusal while the redo is unreachable, REMOTE refused, reads refused until the replay, replay
   of snapshot and tail at start, a full restart, forwarding to the sequencer, a takeover that applies its
   predecessor's tail, and Watch delivering only acked writes on the sequencer and on another member.
+- `.../store/CompactedRevisionTest.java`: after a compaction folded the highest revision away, and after
+  a full restart lost MEMORY writes, the next revision still exceeds every one issued (#82).
 - `.../store/EntryLocksTest.java`: lock order and map locks excluding their entries.
 - `.../RecordWriteSurfaceE2ETest.java`: the same answers over gRPC through the generated wrapper, Get's
   revision, Apply, and `Watch<T>Changes` (snapshot, then only acked writes).

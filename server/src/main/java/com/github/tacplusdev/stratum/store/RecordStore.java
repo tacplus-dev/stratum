@@ -70,7 +70,9 @@ import com.github.tacplusdev.stratum.model.types.vservices.query.Query;
  *       failure refuses the whole operation and nothing is written.</li>
  *   <li>Assign the revisions and the next seq, and append the operation to the
  *       redo at the level it is owed: the highest of its types' levels and what
- *       it asked for. A MEMORY write is not appended.</li>
+ *       it asked for. A MEMORY write is not appended. Revisions past the log's
+ *       revision floor ({@link #REVISION_FLOOR_TYPE}) raise it in the same
+ *       append, or, for a MEMORY write, in an append of the floor alone.</li>
  *   <li>Wait for the redo's ack at that level. No ack in time, a refusal or an
  *       unreachable redo refuses the write (UNAVAILABLE): nothing is applied and
  *       nothing is published, and the store replays before it writes again.</li>
@@ -85,7 +87,9 @@ import com.github.tacplusdev.stratum.model.types.vservices.query.Query;
  * then the tail. Reads and writes are refused (UNAVAILABLE) until it has. A
  * member that becomes the sequencer replays too, applying only what the store
  * has not applied yet, so a write the old sequencer appended but never applied
- * is not lost: the log is the database.
+ * is not lost: the log is the database. The next revision continues above the
+ * highest one replayed, the revision floor included, so above every revision
+ * ever handed out (stratum#82).
  */
 public final class RecordStore {
 
@@ -103,6 +107,19 @@ public final class RecordStore {
     static final String APPLIED_SEQ = "applied_seq";
     static final String LAST_REVISION = "last_revision";
     static final String REPLAYED = "replayed";
+
+    /**
+     * The log's revision floor (stratum#82): one entry, never deleted, whose
+     * revision is at least every revision the store has handed out. It is the
+     * entry compaction always keeps, so a replay resumes above it whatever was
+     * folded away or never logged (a MEMORY write). Not a record type: '/' is
+     * in no proto name, so no build holds it and a replay only reads its
+     * revision.
+     */
+    static final String REVISION_FLOOR_TYPE = "stratum/revision-floor";
+    private static final RedoKey REVISION_FLOOR_KEY = RedoKey.newBuilder().setStringKey("floor").build();
+    /** How far past a write's revisions the floor is raised, so few appends carry it. */
+    static final long REVISION_FLOOR_STEP = 1024;
 
     private static final String USER_CONTEXT_KEY = "stratum.record-store";
 
@@ -125,6 +142,8 @@ public final class RecordStore {
     private final Object order = new Object();
     private long nextSeq;
     private long nextRevision;
+    /** The revision floor appended to the log; no revision above it is handed out before it is acked. */
+    private long revisionFloor;
     private long nextTicket;
     private long turn;
     private volatile boolean inSync;
@@ -289,7 +308,10 @@ public final class RecordStore {
         }
         synchronized (order) {
             nextSeq = r.lastSeq + 1;
+            // r.maxRevision counts the revision floor's entry, which every revision
+            // handed out before is at most, however much was compacted or not logged.
             nextRevision = Math.max(r.maxRevision, lastRevision) + 1;
+            revisionFloor = nextRevision - 1;
             nextTicket = 0;
             turn = 0;
         }
@@ -511,6 +533,9 @@ public final class RecordStore {
         }
 
         boolean logged = owed != Durability.DURABILITY_MEMORY;
+        // A MEMORY write is not appended, but a floor it needs raised is, at LOCAL.
+        Durability appendedAt = logged ? owed : Durability.DURABILITY_LOCAL;
+        boolean appended;
         long ticket;
         long seq = 0;
         long firstRevision;
@@ -533,12 +558,26 @@ public final class RecordStore {
                 }
                 redoChanges.add(c.build());
             }
-            if (logged) {
+            List<RedoChange> toAppend = logged ? redoChanges : new ArrayList<>(1);
+            if (nextRevision - 1 > revisionFloor) {
+                // Raised in the same append, so the write is answered only once its
+                // revisions are under a floor in the log. A later write within the
+                // floor answers after this one (its turn), so only if this was acked.
+                revisionFloor = nextRevision - 1 + REVISION_FLOOR_STEP;
+                toAppend.add(RedoChange.newBuilder()
+                        .setRecordType(REVISION_FLOOR_TYPE)
+                        .setKey(REVISION_FLOOR_KEY)
+                        .setOp(RedoOp.REDO_OP_PUT)
+                        .setRevision(revisionFloor)
+                        .build());
+            }
+            appended = !toAppend.isEmpty();
+            if (appended) {
                 seq = nextSeq++;
                 acked = redo.append(RedoAppend.newBuilder()
                         .setSeq(seq)
-                        .addAllChanges(redoChanges)
-                        .setDurability(owed)
+                        .addAllChanges(toAppend)
+                        .setDurability(appendedAt)
                         .setTraceId(traceId)
                         .build());
             } else {
@@ -558,7 +597,7 @@ public final class RecordStore {
             redo.reset();
             awaitTurn(ticket);
             endTurn(ticket);
-            throw refusal(e, seq, owed);
+            throw refusal(e, seq, appendedAt);
         }
 
         awaitTurn(ticket);
@@ -595,7 +634,7 @@ public final class RecordStore {
                         .setRevision(revision)
                         .setDurability(level));
             }
-            if (logged) {
+            if (appended) {
                 meta.set(APPLIED_SEQ, seq);
             }
             meta.set(LAST_REVISION, firstRevision + ops.size() - 1);
