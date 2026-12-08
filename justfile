@@ -14,8 +14,16 @@ default: generate
 generate:
   #!/usr/bin/env bash
   set -euo pipefail
-  pin="$(sed -n -E 's/^tacplus:[[:space:]]*"?([0-9]+\.[0-9]+\.[0-9]+)"?[[:space:]]*$/\1/p' tacplus.lock)"
-  [[ -n "$pin" ]] || { echo "generate: tacplus.lock pins no tacplus release" >&2; exit 1; }
+  # The pin is an exact release (X.Y.Z) or main at a commit (`tacplus: main`,
+  # `commit: <40 hex>`; the release cycle's rule 5), which the build image's
+  # tacplus builds from source and stamps main-<12 hex> (tacplus images/tacplus.sh).
+  pin="$(sed -n -E 's/^tacplus:[[:space:]]*"?([0-9]+\.[0-9]+\.[0-9]+|main)"?[[:space:]]*$/\1/p' tacplus.lock)"
+  [[ -n "$pin" ]] || { echo "generate: tacplus.lock pins no tacplus release (X.Y.Z, or main with commit:)" >&2; exit 1; }
+  if [[ "$pin" == main ]]; then
+    commit="$(sed -n -E 's/^commit:[[:space:]]*"?([0-9a-f]{40})"?[[:space:]]*$/\1/p' tacplus.lock)"
+    [[ -n "$commit" ]] || { echo "generate: tacplus.lock pins main without commit: <40 hex>" >&2; exit 1; }
+    pin="main-${commit:0:12}"
+  fi
   running="$({{TACPLUS}} --version | awk '{print $NF}')"
   if [[ "$running" != "$pin" ]]; then
     echo "generate: tacplus.lock pins tacplus $pin, but {{TACPLUS}} is $running" >&2; exit 1
