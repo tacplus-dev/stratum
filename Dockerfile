@@ -29,7 +29,8 @@ ADD --chmod=0755 --checksum=sha256:${LAUNCHER_SHA256_arm64} \
 # fixes (#40). Its unfixed MEDIUM, LOW and UNKNOWN advisories are recorded in
 # security-baseline.json under this digest: a commit that moves the digest
 # moves them too (`looper-scan baseline`), or the next nightly reports them new.
-FROM gcr.io/distroless/java21-debian13@sha256:e5ddc8b22604bf842e43e0e3cc6694da4c3440714749121f024e2ee1d1808539
+# Moved 2026-12-10 to the build carrying glibc 2.41-12+deb13u6 (CVE-2026-136270).
+FROM gcr.io/distroless/java21-debian13@sha256:29750d2a367acdc928604e0e188e7ca8025ee29b0e6d19eae15a72e4e43dc8fe
 
 ARG BUILD_DATE
 ARG VCS_REF
