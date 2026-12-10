@@ -2,18 +2,23 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.github.tacplusdev.stratum.store;
 
+import java.io.Serializable;
+
+import com.google.protobuf.ByteString;
+import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Message;
 
+import com.github.tacplusdev.stratum.model.types.sys.errors.ProtoException;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoKey;
 import com.github.tacplusdev.stratum.model.types.sys.spec.Spec.Durability;
 
 /**
- * One conditional write, as the generated {@code StratumRecordTypes} decodes it
- * from a {@code RecordOp}: what it does to which entry, and on what condition.
+ * One conditional write from a record-plane operation or a client writer:
+ * what it does to which entry, and on what condition.
  */
 public final class WriteOp {
 
-    public enum Kind { PUT, INSERT_IF_ABSENT, REPLACE_IF_UNCHANGED, DELETE }
+    public enum Kind { PUT, INSERT_IF_ABSENT, REPLACE_IF_PRESENT, REPLACE_IF_UNCHANGED, DELETE }
 
     final Kind kind;
     final RecordType type;
@@ -50,6 +55,11 @@ public final class WriteOp {
                 null, null, durability);
     }
 
+    public static WriteOp replaceIfPresent(RecordType type, Message item, Durability durability) {
+        return new WriteOp(Kind.REPLACE_IF_PRESENT, type, type.keyOf(item), item, type.namespaceOf(item),
+                null, null, durability);
+    }
+
     public static WriteOp replaceIfRevision(RecordType type, Message item, long expectedRevision,
                                             Durability durability) {
         return new WriteOp(Kind.REPLACE_IF_UNCHANGED, type, type.keyOf(item), item, type.namespaceOf(item),
@@ -64,6 +74,27 @@ public final class WriteOp {
 
     public static WriteOp delete(RecordType type, RedoKey key, String namespace, Durability durability) {
         return new WriteOp(Kind.DELETE, type, key, null, namespace, null, null, durability);
+    }
+
+    /** A forwarded single write names the record by its proto name and carries its key and rows as bytes. */
+    record Forwarded(Kind kind, String typeName, ByteString key, ByteString item, String namespace,
+                     Long expectedRevision, ByteString expectedItem, int durability) implements Serializable {
+        WriteOp decode(RecordTypes types) throws InvalidProtocolBufferException {
+            RecordType type = types.byName(typeName);
+            if (type == null) {
+                throw new ProtoException(ProtoException.INVALID_ARGUMENT, "unknown record type " + typeName);
+            }
+            Message row = item == null ? null : type.parse(item);
+            Message expected = expectedItem == null ? null : type.parse(expectedItem);
+            return new WriteOp(kind, type, RedoKey.parseFrom(key), row, namespace,
+                    expectedRevision, expected, Durability.forNumber(durability));
+        }
+    }
+
+    Forwarded forSequencer() {
+        return new Forwarded(kind, type.fullName(), entry.key().toByteString(),
+                item == null ? null : item.toByteString(), namespace, expectedRevision,
+                expectedItem == null ? null : expectedItem.toByteString(), durability.getNumber());
     }
 
     public Kind kind() { return kind; }

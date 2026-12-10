@@ -24,6 +24,8 @@ import com.github.tacplusdev.stratum.hazelcast.MemberNetwork;
 import com.github.tacplusdev.stratum.hazelcast.StratumMapConfig;
 import com.github.tacplusdev.stratum.store.GrpcRedoLog;
 import com.github.tacplusdev.stratum.store.RecordStore;
+import com.github.tacplusdev.stratum.store.TenantSliceWriter;
+import com.github.tacplusdev.stratum.model.s2sm.internal.grpc.servers.services.stratum.SliceWriter.SliceWriterHandler;
 import com.github.tacplusdev.stratum.model.s2sm.ServiceManager;
 import com.github.tacplusdev.stratum.model.chassis.collection.CollectionRuntime;
 import com.github.tacplusdev.stratum.model.types.services.kernel.Kernel;
@@ -86,9 +88,7 @@ public class StratumHandler extends StratumVServiceBase {
      */
     @Override
     protected synchronized StratumRecordMaps provideRecordPlane() {
-        if (store == null) {
-            applyConfig(Helpers.configDefaults(Stratum.Config.getDefaultInstance()).build());
-        }
+        recordStore();
         if (recordMaps == null) {
             // Suppliers, not captured references, so the plane sees the store once
             // it is up. The query registry is a Hazelcast map: a handle opened on one
@@ -97,6 +97,23 @@ public class StratumHandler extends StratumVServiceBase {
                     () -> store.hazelcast().getMap(StratumMapConfig.RECORD_QUERIES_MAP));
         }
         return recordMaps;
+    }
+
+    private synchronized RecordStore recordStore() {
+        if (store == null) {
+            applyConfig(Helpers.configDefaults(Stratum.Config.getDefaultInstance()).build());
+        }
+        return store;
+    }
+
+    @Override
+    public SliceWriterHandler getSliceWriterGrpcImpl() {
+        return new TenantSliceWriter(this::recordStore);
+    }
+
+    @Override
+    public void handleSliceWriterConfig(Stratum.Config cfg) throws Exception {
+        applyConfig(cfg);
     }
 
     @Override

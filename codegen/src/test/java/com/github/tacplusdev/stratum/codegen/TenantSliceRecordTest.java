@@ -120,6 +120,36 @@ class TenantSliceRecordTest {
     }
 
     @Test
+    void clientWriterRetiresOnlyThePeerSliceMutations(@TempDir Path dir, @TempDir Path out) throws IOException {
+        tree(dir, true, true);
+        Files.writeString(dir.resolve("services/store.proto"), """
+                syntax = "proto3";
+                package store;
+                option (spec.record_store) = {
+                  config_push_writers: {c2s_service: "store.SliceWriter"},
+                  config_push: true
+                };
+                """);
+        List<RecordDiscovery.RecordDecl> records = RecordDiscovery.discover(dir);
+        VServiceDiscovery.RecordPlane plane = VServiceDiscovery.discoverRecordPlane(dir, "stratum");
+        RecordMapImplGenerator.generate(out, plane.s2s, records);
+        RecordStoreGenerator.generate(out, records);
+        Path pkg = out.resolve(HOST_PKG);
+        String maps = Files.readString(pkg.resolve("StratumRecordMaps.java"));
+        String types = Files.readString(pkg.resolve("StratumRecordTypes.java"));
+
+        for (String verb : List.of("Put", "InsertIfAbsent", "ReplaceIfUnchanged", "Delete")) {
+            assertFalse(maps.contains(lower(verb) + "TenantSliceRecord("), verb);
+            assertFalse(types.contains(verb + "TenantSliceRecordRequest"), verb);
+            assertTrue(maps.contains(lower(verb) + "DemoEvent("), verb);
+            assertTrue(types.contains(verb + "DemoEventRequest"), verb);
+        }
+        assertTrue(maps.contains("getTenantSliceRecord("));
+        assertTrue(maps.contains("watchTenantSliceRecordChanges("));
+        assertTrue(types.contains("CONFIGPUSH_TENANT_SLICE_RECORD = new RecordType("));
+    }
+
+    @Test
     void theC2SHalfDoesNotCarryIt(@TempDir Path dir, @TempDir Path out) throws IOException {
         tree(dir, true, true);
         List<RecordDiscovery.RecordDecl> records = RecordDiscovery.discover(dir);

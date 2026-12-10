@@ -33,6 +33,7 @@ import com.github.tacplusdev.stratum.hazelcast.MemberNetwork;
 import com.github.tacplusdev.stratum.hazelcast.StratumMapConfig;
 import com.github.tacplusdev.stratum.model.types.services.letsencrypt.Letsencrypt.CertMagicState;
 import com.github.tacplusdev.stratum.model.types.services.letsencrypt.Letsencrypt.LetsEncryptCert;
+import com.github.tacplusdev.stratum.model.types.sys.configpush.Configpush;
 import com.github.tacplusdev.stratum.model.types.sys.errors.ProtoException;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoChange;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoOp;
@@ -463,6 +464,30 @@ class RecordStoreTest {
         assertEquals(1, redo.lastSeq(), "one writer of the log");
         assertTrue(other.readable());
         assertEquals(1, rows(sequencer).get("a").getExpiresAt());
+    }
+
+    @Test
+    void sliceWritesForwardTheirTraceIdsAndConditionsToTheSequencer() throws Exception {
+        InMemoryRedoLog redo = new InMemoryRedoLog();
+        started(redo);
+        RecordStore other = store(member(), redo, Duration.ofSeconds(5));
+        waitFor(() -> members.get(1).getCluster().getMembers().size() == 2);
+        assertFalse(other.isSequencer());
+
+        TenantSliceWriter writer = new TenantSliceWriter(() -> other);
+        var item = Configpush.TenantSliceRecord.newBuilder().setSliceField(1).build();
+        String createTrace = "Qm3xV7pLz9KwR2tYbN8sD4";
+        String updateTrace = "s8YP3dXS0vLhWGTrB9F6Ag";
+        String deleteTrace = "R7D9Zkbp2qW0UjcJsQ5xHg";
+        var create = Configpush.CreateTenantSliceRecordRequest.newBuilder()
+                .setItem(item).setTargetTenant("acme0001").setTraceId(createTrace).build();
+        writer.createTenantSliceRecord(null, create);
+        assertEquals(ProtoException.ALREADY_EXISTS, code(() -> writer.createTenantSliceRecord(null, create)));
+        writer.updateTenantSliceRecord(null, Configpush.UpdateTenantSliceRecordRequest.newBuilder()
+                .setItem(item).setTargetTenant("acme0001").setTraceId(updateTrace).build());
+        writer.deleteTenantSliceRecord(null, Configpush.DeleteTenantSliceRecordRequest.newBuilder()
+                .setSliceField(1).setTargetTenant("acme0001").setTraceId(deleteTrace).build());
+        assertEquals(List.of(createTrace, updateTrace, deleteTrace), redo.appendTraces());
     }
 
     /** The forward of a Get is caused by it, so it carries the Get's trace_id to the sequencer. */

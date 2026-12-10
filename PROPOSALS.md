@@ -241,13 +241,6 @@ the looper then marks it `promoted` or `declined` here with the date.
   move or except here. Either looper-scan should treat `ci/trivy.sh` as a CI tool script (it isn't `ci/tools.sh`),
   or stratum should install trivy through a `ci/tools.sh`. Then the next trivy release gets moved, and an advisory
   still open gets an exception that expires. It needs a looper decision, so it isn't filed as a stratum bug.
-- **Who may write a tenant's pushed config slices** (2026-12-01, #62): `configpush.TenantSliceRecord` rides the
-  `query` trait's S2S half with the trait's audience, `auth_services: ["stratum"]` (`proto/vservices/query.proto`),
-  so today no other service can write the kernel's slice: Skipper and kernel#35's per-field writer need to be
-  admitted before any tenant can be signed into on kernel#70. Adding them to the trait opens the S2S half of the
-  whole record plane, every record type, to them. Narrower would be a write audience of the injected record's own
-  (`config_push` naming its writers), which is a tacplus change (tacplus#927's contract gives it the trait's).
-  Needs a decision: widen the trait, or ask tacplus for the narrower grant. docs/CONFIG_PUSH.md says which.
 - **A watch snapshot's revision after a replay** (2026-12-01, #62): `Watch<T>Changes` answers its snapshot at
   `ChangeFeed.lastRevision(type)`, which counts only what this member's feed delivered: after a replay, or on a
   member that joined after the last write, it is 0 though the rows have revisions. #62 fixed it for

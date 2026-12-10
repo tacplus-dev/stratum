@@ -595,11 +595,7 @@ public final class RecordMapImplGenerator {
             }
         }
 
-        boolean anyWritable = false;
-        for (RecordDiscovery.RecordDecl e : records) {
-            anyWritable |= !e.isPrivate;
-        }
-        if (anyWritable) {
+        if (records.stream().anyMatch(e -> !e.isPrivate && !e.clientWrites)) {
             w.println();
             w.println("    /** The operation, all or nothing, once the redo service has acked it. */");
             w.println("    @Override");
@@ -621,6 +617,8 @@ public final class RecordMapImplGenerator {
             w.println("        return store().apply(" + msgs + ".RecordApplyRequest.newBuilder()");
             w.println("                .addOps(op).setDurability(durability).setTraceId(traceId).build()).getResults(0);");
             w.println("    }");
+        }
+        if (records.stream().anyMatch(e -> !e.isPrivate)) {
             w.println();
             w.println("    /** A record watch change for a committed change of the feed. */");
             w.println("    private static " + msgs + ".RecordChangeType changeType(ChangeFeed.Kind kind) {");
@@ -673,16 +671,18 @@ public final class RecordMapImplGenerator {
         w.println("                .setItem((" + fqn + ") s.row).setRevision(s.revision).build();");
         w.println("    }");
 
-        String[] writes = e.isAppendOnly()
-                ? new String[] {"InsertIfAbsent"}
-                : new String[] {"Put", "InsertIfAbsent", "ReplaceIfUnchanged", "Delete"};
-        for (String verb : writes) {
-            w.println();
-            w.println("    @Override");
-            w.println("    public " + msgs + ".RecordWriteResult " + lower(verb + t)
-                    + "(Caller caller, " + msgs + "." + verb + t + "Request req) throws ProtoException {");
-            w.println("        return write(req, req.getDurability(), req.getTraceId());");
-            w.println("    }");
+        if (!e.clientWrites) {
+            String[] writes = e.isAppendOnly()
+                    ? new String[] {"InsertIfAbsent"}
+                    : new String[] {"Put", "InsertIfAbsent", "ReplaceIfUnchanged", "Delete"};
+            for (String verb : writes) {
+                w.println();
+                w.println("    @Override");
+                w.println("    public " + msgs + ".RecordWriteResult " + lower(verb + t)
+                        + "(Caller caller, " + msgs + "." + verb + t + "Request req) throws ProtoException {");
+                w.println("        return write(req, req.getDurability(), req.getTraceId());");
+                w.println("    }");
+            }
         }
 
         // Snapshot, then the store's committed changes. The revision is read

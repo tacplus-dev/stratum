@@ -477,18 +477,38 @@ public final class RecordStore {
     }
 
     Query.RecordApplyResponse applyHere(Query.RecordApplyRequest request) throws ProtoException {
-        onSequencerWork.accept(request.getTraceId());
         List<WriteOp> ops = new ArrayList<>();
         for (Query.RecordOp op : request.getOpsList()) {
             ops.add(types.decode(op));
         }
+        return applyHere(ops, Durability.forNumber(request.getDurabilityValue()), request.getTraceId());
+    }
+
+    /** A single write from a client RPC, under that request's trace_id. */
+    Query.RecordWriteResult write(WriteOp op, String traceId) throws ProtoException {
+        if (isSequencer()) {
+            return writeHere(op, traceId);
+        }
+        byte[] reply = forward(SequencerCall.write(op, traceId));
+        try {
+            return Query.RecordWriteResult.parseFrom(reply);
+        } catch (InvalidProtocolBufferException e) {
+            throw new ProtoException(ProtoException.INTERNAL, "sequencer reply: " + e.getMessage(), e);
+        }
+    }
+
+    private Query.RecordWriteResult writeHere(WriteOp op, String traceId) throws ProtoException {
+        return applyHere(List.of(op), op.durability, traceId).getResults(0);
+    }
+
+    private Query.RecordApplyResponse applyHere(List<WriteOp> ops, Durability requested, String traceId) throws ProtoException {
+        onSequencerWork.accept(traceId);
         if (ops.isEmpty()) {
             throw new ProtoException(ProtoException.INVALID_ARGUMENT, "the operation carries no write");
         }
         Set<EntryId> seen = new HashSet<>();
         List<EntryId> entries = new ArrayList<>();
-        Durability owed = Durability.forNumber(Math.max(Durability.DURABILITY_MEMORY_VALUE,
-                request.getDurabilityValue()));
+        Durability owed = higher(Durability.DURABILITY_MEMORY, requested);
         for (WriteOp op : ops) {
             if (!seen.add(op.entry)) {
                 throw new ProtoException(ProtoException.INVALID_ARGUMENT,
@@ -498,7 +518,7 @@ public final class RecordStore {
             owed = higher(higher(owed, op.durability), op.type.durability());
         }
 
-        catchUp(request.getTraceId());
+        catchUp(traceId);
         gate.readLock().lock();
         try {
             if (!inSync || !isSequencer()) {
@@ -506,7 +526,7 @@ public final class RecordStore {
                         "the record store is not in sync with the redo service; retry");
             }
             try (EntryLocks.Hold held = locks.lockEntries(entries)) {
-                return commit(ops, owed, request.getTraceId());
+                return commit(ops, owed, traceId);
             }
         } finally {
             gate.readLock().unlock();
@@ -664,11 +684,8 @@ public final class RecordStore {
                     throw new ProtoException(ProtoException.ALREADY_EXISTS, at + op.entry + " already exists");
                 }
                 return;
+            case REPLACE_IF_PRESENT:
             case REPLACE_IF_UNCHANGED:
-                if (row == null || foreign) {
-                    throw new ProtoException(ProtoException.NOT_FOUND, at + op.entry + " not found");
-                }
-                return;
             case DELETE:
                 if (row == null || foreign) {
                     throw new ProtoException(ProtoException.NOT_FOUND, at + op.entry + " not found");
@@ -842,25 +859,32 @@ public final class RecordStore {
 
         private final boolean isApply;
         private final byte[] payload;
+        private final WriteOp.Forwarded write;
         private final String namespace;
-        /** A read's trace_id; an apply's is in its request. */
+        /** A point read or single write's trace_id; an Apply carries its own. */
         private final String traceId;
         private transient HazelcastInstance hz;
 
-        private SequencerCall(boolean isApply, byte[] payload, String namespace, String traceId) {
+        private SequencerCall(boolean isApply, byte[] payload, String namespace, String traceId, WriteOp.Forwarded write) {
             this.isApply = isApply;
             this.payload = payload;
+            this.write = write;
             this.namespace = namespace;
             this.traceId = traceId;
         }
 
         static SequencerCall apply(Query.RecordApplyRequest request) {
-            return new SequencerCall(true, request.toByteArray(), "", "");
+            return new SequencerCall(true, request.toByteArray(), "", "", null);
+        }
+
+        static SequencerCall write(WriteOp op, String traceId) {
+            // An older sequencer sees an empty Apply and refuses it.
+            return new SequencerCall(true, new byte[0], "", traceId, op.forSequencer());
         }
 
         static SequencerCall get(String type, RedoKey key, String namespace, String traceId) {
-            return new SequencerCall(false,
-                    RedoChange.newBuilder().setRecordType(type).setKey(key).build().toByteArray(), namespace, traceId);
+            byte[] entry = RedoChange.newBuilder().setRecordType(type).setKey(key).build().toByteArray();
+            return new SequencerCall(false, entry, namespace, traceId, null);
         }
 
         @Override
@@ -875,6 +899,9 @@ public final class RecordStore {
                 if (store == null || !store.isSequencer()) {
                     throw new ProtoException(ProtoException.UNAVAILABLE,
                             "this member is no longer the store's sequencer; retry");
+                }
+                if (write != null) {
+                    return new Reply(store.writeHere(write.decode(store.types), traceId).toByteArray(), 0, null);
                 }
                 if (isApply) {
                     return new Reply(store.applyHere(Query.RecordApplyRequest.parseFrom(payload)).toByteArray(), 0, null);

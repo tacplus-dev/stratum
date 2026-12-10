@@ -1,6 +1,6 @@
 # Pushed tenant config slices
 
-Issue: stratum#62 (parent tacplus-dev/kernel#70). Contract: tacplus#927, tacplus docs/USER.md "Per-Tenant
+Issue: stratum#62 (parent tacplus-dev/kernel#70). Contract: tacplus#927 and tacplus#1256, tacplus docs/USER.md "Per-Tenant
 Config Pushed to Its Owner" and docs/API.md "Pushed Tenant Config Slices". Decision: tacplus-dev/roadmap
 `decisions/skipper-and-admiral-2026-11-01.md`, addendum 2026-11-19.
 
@@ -14,25 +14,32 @@ so until a tenant's Stratum has pushed them, no one can sign in to that tenant.
 Stratum declares it in `proto/services/stratum.proto`:
 
 ```protobuf
-option (spec.record_store) = {no_bus_ingest: true, config_push: true};
+option (spec.record_store) = {
+  no_bus_ingest: true, config_push: true,
+  config_push_writers: {c2s_service: "stratum.SliceWriter"}
+};
 ```
 
 ## Writing the kernel's slice
 
-A tenant's services (Skipper, and the kernel's own per-field writes, tacplus-dev/kernel#35) write the
-kernel's slice as one entry of the sys record `configpush.TenantSliceRecord`:
+A tenant admin or tenant-side test client writes the kernel's settings through the tenant API,
+`stratum.SliceWriter`. Set `target_tenant` to the instance's tenant ID. Create and Update take one
+`configpush.TenantSliceRecord` in `item`.
 
 | Field | Value |
 |---|---|
 | `slice_field` | `1`, the kernel's registered `tenant_slice_field` (tacplus-dev/registry) |
 | `value` | a `credentials.KernelTenantSettings`, protobuf binary encoded (at most 4 MB) |
 
-through Stratum's record plane, `query.RecordMap` (its S2S half), routed to the tenant by `target_tenant`:
-`PutTenantSliceRecord`, `InsertIfAbsentTenantSliceRecord`, `ReplaceIfUnchangedTenantSliceRecord` (for a
-read-modify-write of one field of the settings, against the revision `GetTenantSliceRecord` returned),
-`DeleteTenantSliceRecord`, or an `Apply` of several. The entry is keyed by `slice_field` alone: the record has
-no namespace field, because a tenant's Stratum holds one tenant and the record plane's tenant door already
-refuses a call routed to another one (tacplus#207).
+| RPC | Required grant | Effect |
+|---|---|---|
+| `CreateTenantSliceRecord` | `STRATUM_SLICE_WRITER_CREATE_TENANT_SLICE_RECORD` | Inserts the slice. Returns `ALREADY_EXISTS` if present. |
+| `UpdateTenantSliceRecord` | `STRATUM_SLICE_WRITER_UPDATE_TENANT_SLICE_RECORD` | Replaces the entire slice. Returns `NOT_FOUND` if absent. |
+| `DeleteTenantSliceRecord` | `STRATUM_SLICE_WRITER_DELETE_TENANT_SLICE_RECORD` | Removes the slice by `slice_field`. Returns `NOT_FOUND` if absent. |
+
+Each successful call returns the store-assigned positive revision and the acknowledged durability.
+`DURABILITY_LOCAL` is the default and the minimum. The S2S record plane retains reads and
+`WatchTenantSliceRecordChanges`. Its `Apply` reserves the former slice mutation cases.
 
 Stratum never decodes `value`. The kernel does, and validates it: a value that does not decode as
 `KernelTenantSettings`, or fails its generated validation, ends the push stream `INVALID_ARGUMENT` and the
@@ -46,21 +53,19 @@ here. Write field 1 only.
 
 ### Who may write it today
 
-The record is carried on the S2S half of the `query` trait, with the trait's audience, `auth_services` in
-`proto/vservices/query.proto`. That list is `["stratum"]` today, a closed door: no other service may call the
-S2S half yet, so neither Skipper nor the kernel's per-field writer can write the slice until it names them.
-Opening it opens the S2S half of the whole record plane to them, every record type, which is a decision of its
-own (PROPOSALS.md).
+The caller must be in the instance's own tenant and hold the exact grant for the requested RPC.
+Neither `STRATUM_ANY` nor `STRATUM_WRITE_ANY` grants a slice write. Other tenants, parent namespaces
+and `/system` callers are refused even with the exact grant. Stratum declares no `auth_actors`, so
+only direct callers are admitted. The fleet pipeline never seeds tenant settings.
 
 ## How it reaches the kernel
 
-All of it is generated (tacplus 2.8); Stratum's own code only serves the record:
+Stratum serves the record and tacplus generates the feed and publisher.
 
-- The record is written like any other: appended to the redo service and acked there at `DURABILITY_LOCAL`
-  before it is applied (docs/DURABILITY.md), so it survives a restart and is replayed at every start.
-- Stratum's codegen (`codegen/`, `RecordDiscovery.tenantSliceRecord`) serves the record on the plane's S2S
-  half: it is no `(spec.record)`, so it is found by the store's `config_push` declaration and read from
-  `sys/configpush.proto`; it has no C2S half.
+- Stratum appends each write to the redo service and waits for its ack at the requested durability before
+  applying it (docs/DURABILITY.md). It replays the tenant’s writes on restart.
+- Stratum's codegen discovers `TenantSliceRecord` in `sys/configpush.proto` through the store's
+  `config_push` declaration. It generates the S2S reads and watch over the same table that SliceWriter updates.
 - The generated ServiceManager holds a `ConfigPushPublisher` whose owners are every service the registry gives
   a `tenant_slice_field`, and a `ConfigPushFeed` that watches `WatchTenantSliceRecordChanges` with no caller,
   routed to the instance's own tid. Each entry of the watch's snapshot is pushed at the snapshot's revision,

@@ -169,6 +169,9 @@ public final class RecordStoreGenerator {
         w.println("        Message req = (Message) op.getField(set);");
         w.println("        switch (req.getDescriptorForType().getName()) {");
         for (RecordDiscovery.RecordDecl r : records) {
+            if (r.clientWrites) {
+                continue;
+            }
             String t = r.typeName;
             String c = constant(r);
             w.println("            case \"Put" + t + "Request\": {");

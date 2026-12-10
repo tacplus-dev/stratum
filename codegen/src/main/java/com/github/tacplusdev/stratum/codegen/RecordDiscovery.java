@@ -101,11 +101,13 @@ public final class RecordDiscovery {
         public final String outerClassName;
         /**
          * True for the sys record configpush.TenantSliceRecord alone: tacplus
-         * carries it on the plane's S2S half only, so no C2S method serves it,
+         * carries it on the plane's S2S half only, so no C2S query serves it,
          * and it has no (spec.store_namespace) field (see
          * {@link RecordDiscovery#tenantSliceRecord}).
          */
         public final boolean s2sOnly;
+        /** The store declares a client writer for this record, retiring its peer mutations. */
+        public final boolean clientWrites;
 
         public RecordDecl(String protoPackage, String typeName, String protoRelPath,
                           String recordKey, String keyProtoType, List<QueryField> queryFields,
@@ -114,14 +116,14 @@ public final class RecordDiscovery {
                           String javaPackage, String outerClassName) {
             this(protoPackage, typeName, protoRelPath, recordKey, keyProtoType, queryFields, mutability,
                     storeNamespaceField, deletedFlagField, isPrivate, durability, javaPackage, outerClassName,
-                    false);
+                    false, false);
         }
 
         RecordDecl(String protoPackage, String typeName, String protoRelPath,
                    String recordKey, String keyProtoType, List<QueryField> queryFields,
                    String mutability, String storeNamespaceField, String deletedFlagField,
                    boolean isPrivate, String durability,
-                   String javaPackage, String outerClassName, boolean s2sOnly) {
+                   String javaPackage, String outerClassName, boolean s2sOnly, boolean clientWrites) {
             this.protoPackage = protoPackage;
             this.typeName = typeName;
             this.protoRelPath = protoRelPath;
@@ -136,6 +138,7 @@ public final class RecordDiscovery {
             this.javaPackage = javaPackage;
             this.outerClassName = outerClassName;
             this.s2sOnly = s2sOnly;
+            this.clientWrites = clientWrites;
         }
 
         /** True when the record type is written once and never updated or deleted. */
@@ -183,13 +186,13 @@ public final class RecordDiscovery {
             "option\\s+java_outer_classname\\s*=\\s*\"([^\"]+)\"");
     private static final Pattern MESSAGE_START = Pattern.compile("^message\\s+(\\w+)\\s*\\{");
     // The record key inside the (spec.record) literal, e.g. { key: "event_id" ... }.
-    // Matched only against recordOptionBlock's brace-balanced text, and only on a
+    // Matched only against optionBlock's brace-balanced text, and only on a
     // bare "key:" — a bare "key:" also matches the tail of sort_key:/partition_key:,
     // which the lookbehind excludes.
     private static final Pattern RECORD_KEY = Pattern.compile(
             "(?<!\\w)key:\\s*\"(\\w+)\"");
     // Start of the (spec.record) annotation literal. Every clause is read only from
-    // INSIDE that literal's balanced braces (see recordOptionBlock): a regex alone
+    // INSIDE that literal's balanced braces (see optionBlock): a regex alone
     // would run past the literal's closing brace into a later message.
     private static final Pattern RECORD_OPTION_START = Pattern.compile(
             "\\(spec\\.record\\)\\s*=\\s*\\{");
@@ -218,13 +221,14 @@ public final class RecordDiscovery {
     //   string spiffe_id = 4 [(spec.query_field) = {op: QUERY_OP_EQ}];
     private static final Pattern QUERY_FIELD = Pattern.compile(
             "(\\w[\\w.]*)\\s+(\\w+)\\s*=\\s*\\d+\\s*\\[[^\\]]*\\(spec\\.query_field\\)\\s*=\\s*\\{([^}]*)\\}");
-    // Matched only against recordOptionBlock's brace-balanced text.
+    // Matched only against optionBlock's brace-balanced text.
     private static final Pattern RECORD_PRIVATE = Pattern.compile("\\bprivate\\s*:\\s*true\\b");
     // The store's (spec.record_store) literal, e.g.
     //   option (spec.record_store) = {no_bus_ingest: true, config_push: true};
     private static final Pattern RECORD_STORE_OPTION = Pattern.compile(
-            "option\\s+\\(spec\\.record_store\\)\\s*=\\s*\\{([^}]*)\\}");
+            "option\\s+\\(spec\\.record_store\\)\\s*=\\s*\\{");
     private static final Pattern CONFIG_PUSH = Pattern.compile("(?<!\\w)config_push\\s*:\\s*true\\b");
+    private static final Pattern CONFIG_PUSH_WRITERS = Pattern.compile("\\bconfig_push_writers\\s*:?\\s*[<{]");
 
     /**
      * The sys record a {@code (spec.record_store).config_push} store holds its
@@ -249,30 +253,24 @@ public final class RecordDiscovery {
             return result;
         }
         boolean configPush = false;
+        boolean clientWrites = false;
         List<Path> protos;
         try (Stream<Path> files = Files.walk(baseDir)) {
             protos = files.filter(p -> p.toString().endsWith(".proto")).sorted().toList();
         }
         for (Path proto : protos) {
-            scanProto(proto, baseDir, result);
-            configPush |= declaresConfigPush(proto);
-        }
-        if (configPush) {
-            result.add(tenantSliceRecord(baseDir));
-        }
-        return result;
-    }
-
-    /** True when the proto declares (spec.record_store) with config_push: true. */
-    private static boolean declaresConfigPush(Path proto) throws IOException {
-        String text = String.join("\n", stripLineComments(Files.readAllLines(proto)));
-        Matcher m = RECORD_STORE_OPTION.matcher(text);
-        while (m.find()) {
-            if (CONFIG_PUSH.matcher(m.group(1)).find()) {
-                return true;
+            List<String> lines = stripLineComments(Files.readAllLines(proto));
+            scanProto(proto, baseDir, lines, result);
+            String storeOption = optionBlock(String.join("\n", lines), RECORD_STORE_OPTION);
+            if (CONFIG_PUSH.matcher(storeOption).find()) {
+                configPush = true;
+                clientWrites |= CONFIG_PUSH_WRITERS.matcher(storeOption).find();
             }
         }
-        return false;
+        if (configPush) {
+            result.add(tenantSliceRecord(baseDir, clientWrites));
+        }
+        return result;
     }
 
     /**
@@ -287,7 +285,7 @@ public final class RecordDiscovery {
      * it by target_tenant and held to it at the tenant door (tacplus#207), so
      * every entry is that tenant's. The generators hold it to no namespace.
      */
-    static RecordDecl tenantSliceRecord(Path baseDir) throws IOException {
+    static RecordDecl tenantSliceRecord(Path baseDir, boolean clientWrites) throws IOException {
         String fullName = TENANT_SLICE_RECORD_PACKAGE + "." + TENANT_SLICE_RECORD_NAME;
         Path proto = baseDir.resolve(TENANT_SLICE_RECORD_PROTO);
         String missing = "the store declares (spec.record_store).config_push, but " + fullName
@@ -328,7 +326,7 @@ public final class RecordDiscovery {
         String relPath = baseDir.relativize(proto).toString();
         return new RecordDecl(protoPackage, TENANT_SLICE_RECORD_NAME, relPath,
                 TENANT_SLICE_RECORD_KEY, "int32", List.of(), "", "", "", false,
-                DEFAULT_DURABILITY, javaPackage, outerClassName, true);
+                DEFAULT_DURABILITY, javaPackage, outerClassName, true, clientWrites);
     }
 
     /**
@@ -351,11 +349,7 @@ public final class RecordDiscovery {
         return b.toString();
     }
 
-    private static void scanProto(Path proto, Path baseDir, List<RecordDecl> result) throws IOException {
-        // Every parse below runs over comment-free text. A commented-out
-        // annotation is not a declaration, and a "{" or "}" in prose would throw
-        // off the brace-balanced message scan.
-        List<String> lines = stripLineComments(Files.readAllLines(proto));
+    private static void scanProto(Path proto, Path baseDir, List<String> lines, List<RecordDecl> result) {
         String relPath = baseDir.relativize(proto).toString();
 
         String protoPackage = "";
@@ -402,7 +396,7 @@ public final class RecordDiscovery {
             i = j;
 
             String body = block.toString();
-            String recordOption = recordOptionBlock(body);
+            String recordOption = optionBlock(body, RECORD_OPTION_START);
             if (recordOption.isEmpty()) {
                 continue;
             }
@@ -490,11 +484,10 @@ public final class RecordDiscovery {
     }
 
     /**
-     * The text of the message's (spec.record) option literal, brace-balanced, or ""
-     * when the message declares none.
+     * The brace-balanced option literal, or "" if the option is absent.
      */
-    private static String recordOptionBlock(String body) {
-        Matcher start = RECORD_OPTION_START.matcher(body);
+    private static String optionBlock(String body, Pattern optionStart) {
+        Matcher start = optionStart.matcher(body);
         if (!start.find()) {
             return "";
         }
