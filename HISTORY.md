@@ -62,3 +62,4 @@ Append-only: add entries at the end, never edit or remove one (CI enforces it). 
 - 2026-12-11 project looper: tacplus pin → main 6c553eec, tacplus's release commit (same compiler as d235a070; D4 matches records by exact commit; tacplus#1169)
 - 2026-12-11 project looper: tacplus pin → main 7fcf10b4, the rustls 0.23.49 builder fix (D4 matches records by exact commit; tacplus#1169)
 - 2026-12-11 project looper StratumConfigStateService.setConfig refuses (PERMISSION_DENIED, the generated wrapper's code and words for a write on a deployment-config root) and applies nothing: the network path that called applyConfig is gone; the wrapper at tacplus d235a070 already refuses before the handler, the handler refuses too should the wrapper change; applyConfig stays for the bootstrap/config deliveries (#84)
+- 2026-12-12 project looper: tacplus pin → main b02000fe, the post-acceptance batch (kernel#35 tid, #1259, #132 trace publisher import, #1038; tacplus#1169)
