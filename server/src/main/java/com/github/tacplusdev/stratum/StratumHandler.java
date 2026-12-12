@@ -146,12 +146,12 @@ public class StratumHandler extends StratumVServiceBase {
             }
             @Override
             public Stratum.Config setConfig(Caller caller, Stratum.Config request) throws ProtoException {
-                try {
-                    applyConfig(request);
-                } catch (RuntimeException e) {
-                    throw new ProtoException(ProtoException.INTERNAL, e.getMessage());
-                }
-                return request;
+                // The wrapper refuses SetConfig on deployment-config roots before dispatch (tacplus#1261).
+                // Refuse here too if the wrapper changes (stratum#84). Only bootstrap/config deliveries
+                // such as handleConfig supply deployment config.
+                throw new ProtoException(ProtoException.PERMISSION_DENIED,
+                        "SetConfig: the root holds fleet deployment config, written only in-process by pipeline apply"
+                                + " or boot install, never over the network");
             }
             @Override
             public void watchConfig(Caller caller, StreamObserver<Stratum.Config> responseObserver) throws ProtoException {
@@ -254,8 +254,8 @@ public class StratumHandler extends StratumVServiceBase {
 
     /**
      * Applies a config: the first one brings the store up, a later one adjusts it.
-     * {@code synchronized} because it is reachable from the lazy init, the config
-     * deliveries and the setConfig RPC, on different threads, and two of them
+     * {@code synchronized} because it is reachable from the lazy init and the
+     * config deliveries on different threads, and two of them
      * bringing a member up at once would leave one joined to the cluster with
      * nobody holding it.
      */
