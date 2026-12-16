@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
@@ -605,31 +606,27 @@ public final class RecordStore {
             }
         }
 
+        Exception ackFailure = null;
         try {
             acked.get(ackTimeoutMs, TimeUnit.MILLISECONDS);
-        } catch (InterruptedException | ExecutionException | TimeoutException e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
+        } catch (InterruptedException | ExecutionException | TimeoutException | CancellationException e) {
             // The append may or may not be in the log. Nothing is applied, and the
             // store replays (applying it if it is there) before it writes again.
-            inSync = false;
-            redo.reset();
-            awaitTurn(ticket);
-            endTurn(ticket);
-            throw refusal(e, seq, appendedAt);
+            ackFailure = e;
         }
 
-        awaitTurn(ticket);
-        if (!inSync) {
-            // An earlier write's ack never came, so the store no longer knows the
-            // log: this one may follow a write that is in the log and not in the
-            // maps. It is not applied here; the replay applies it, in order.
-            endTurn(ticket);
-            throw new ProtoException(ProtoException.UNAVAILABLE, "an earlier write was refused and the store"
-                    + " replays before it applies more; this write's outcome is decided by that replay");
-        }
+        // Every assigned ticket must finish in order. Cancellation cannot skip
+        // an acked change and let a later write advance APPLIED_SEQ past it.
+        boolean interrupted = awaitTurn(ticket);
         try {
+            if (ackFailure != null) {
+                throw refusal(ackFailure, seq, appendedAt);
+            }
+            if (!inSync) {
+                // An earlier write was refused. Replay decides both outcomes.
+                throw new ProtoException(ProtoException.UNAVAILABLE, "an earlier write was refused and the store"
+                        + " replays before it applies more; this write's outcome is decided by that replay");
+            }
             List<ChangeFeed.Change> out = new ArrayList<>(ops.size());
             Query.RecordApplyResponse.Builder response = Query.RecordApplyResponse.newBuilder();
             Query.RecordDurability level = Query.RecordDurability.forNumber(owed.getNumber());
@@ -660,8 +657,17 @@ public final class RecordStore {
             meta.set(LAST_REVISION, firstRevision + ops.size() - 1);
             changes.publish(new ChangeFeed.Committed(out));
             return response.build();
+        } catch (RuntimeException failure) {
+            // A missing ack or a partial apply requires replay before a later
+            // ticket can commit. Even a failed stream reset must retire this turn.
+            inSync = false;
+            redo.reset();
+            throw failure;
         } finally {
             endTurn(ticket);
+            if (interrupted || ackFailure instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -734,16 +740,18 @@ public final class RecordStore {
                 + " (seq " + seq + "): " + why + "; it was not applied", cause);
     }
 
-    private void awaitTurn(long ticket) {
+    private boolean awaitTurn(long ticket) {
+        boolean interrupted = false;
         synchronized (order) {
             while (turn != ticket) {
                 try {
                     order.wait();
                 } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw Status.CANCELLED.withDescription("interrupted awaiting commit order").asRuntimeException();
+                    interrupted = true;
                 }
             }
+            // A notify racing with interrupt can return normally with the flag set.
+            return Thread.interrupted() || interrupted;
         }
     }
 

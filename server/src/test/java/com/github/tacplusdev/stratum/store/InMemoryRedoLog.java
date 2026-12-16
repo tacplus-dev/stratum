@@ -48,6 +48,10 @@ public final class InMemoryRedoLog implements RedoLog {
         this.holdAcks = hold;
     }
 
+    synchronized void cancelHeldAck() {
+        held.get(0).cancel(false);
+    }
+
     /** Acks every held append, in seq order. */
     public synchronized void releaseAcks() {
         for (CompletableFuture<Void> f : held) {
