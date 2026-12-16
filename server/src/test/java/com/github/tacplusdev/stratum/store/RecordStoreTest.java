@@ -18,10 +18,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import com.hazelcast.config.Config;
 import com.hazelcast.core.Hazelcast;
@@ -322,6 +324,77 @@ class RecordStoreTest {
         ChangeFeed.Change c = watch.next();
         assertEquals(rev, c.revision);
         assertEquals(ChangeFeed.Kind.ADD, c.kind);
+    }
+
+    @Test
+    @Timeout(45)
+    void interruptedCommitWaiterRetiresItsTicketAndReplayKeepsTheAckedWrites() throws Exception {
+        InMemoryRedoLog redo = new InMemoryRedoLog();
+        RecordStore s = store(member(), redo, Duration.ofSeconds(15));
+        s.catchUp();
+        redo.holdAcks(true);
+        ExecutorService writers = Executors.newFixedThreadPool(2);
+        FutureTask<Long> middle = new FutureTask<>(() -> {
+            long revision = write(s, put(cert("b", 2)));
+            assertTrue(Thread.currentThread().isInterrupted(), "restore interruption before returning");
+            return revision;
+        });
+        Thread waiter = new Thread(middle);
+        try {
+            Future<Long> first = writers.submit(() -> write(s, put(cert("a", 1))));
+            waitFor(() -> redo.tail().size() == 1);
+            // Only the first ack is held. The second writer waits for its turn after its ack.
+            redo.holdAcks(false);
+            waiter.start();
+            waitFor(() -> redo.tail().size() == 2 && waiter.getState() == Thread.State.WAITING);
+            waiter.interrupt();
+            Future<Long> third = writers.submit(() -> write(s, put(cert("c", 3))));
+            waitFor(() -> redo.tail().size() == 3);
+            assertFalse(third.isDone());
+            redo.releaseAcks();
+            long rev = first.get(5, TimeUnit.SECONDS);
+            assertEquals(rev + 1, middle.get(5, TimeUnit.SECONDS));
+            assertEquals(rev + 2, third.get(5, TimeUnit.SECONDS));
+            assertEquals(rev + 1, s.get(TYPE, StratumRecordTypes.letsEncryptCertKey("b"), NS, "").revision);
+            s.shutdown();
+            members.get(0).shutdown();
+            RecordStore replayed = started(redo);
+            assertEquals(List.of(cert("a", 1), cert("b", 2), cert("c", 3)),
+                    List.of(rows(replayed).get("a"), rows(replayed).get("b"), rows(replayed).get("c")));
+        } finally {
+            redo.releaseAcks();
+            waiter.interrupt();
+            writers.shutdownNow();
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void interruptedOrCancelledAckLeavesTheWriteForReplay() throws Exception {
+        InMemoryRedoLog redo = new InMemoryRedoLog();
+        RecordStore s = store(member(), redo, Duration.ofSeconds(15));
+        s.catchUp();
+        redo.holdAcks(true);
+        for (String id : List.of("interrupt", "cancel")) {
+            int before = redo.tail().size();
+            FutureTask<Boolean> result = new FutureTask<>(() -> {
+                assertEquals(ProtoException.UNAVAILABLE, code(() -> write(s, put(cert(id, 1)))));
+                return Thread.currentThread().isInterrupted();
+            });
+            Thread writer = new Thread(result);
+            writer.start();
+            waitFor(() -> redo.tail().size() > before);
+            if (id.equals("interrupt")) {
+                writer.interrupt();
+            } else {
+                redo.cancelHeldAck();
+            }
+            assertEquals(id.equals("interrupt"), result.get(5, TimeUnit.SECONDS));
+            assertFalse(s.inSync());
+            assertNull(rows(s).get(id));
+            s.catchUp();
+            assertEquals(cert(id, 1), rows(s).get(id));
+        }
     }
 
     @Test
