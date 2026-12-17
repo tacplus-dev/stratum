@@ -273,7 +273,23 @@ public final class RecordStore {
      * entry replayed from the redo or written before this member joined.
      */
     public long revision(String type, RedoKey key) {
-        Long r = revisions.get(revisionKey(new EntryId(type, key)));
+        EntryId id = new EntryId(type, key);
+        if (localIndex != null) {
+            RecordType t = types.byName(type);
+            if (t == null) {
+                return 0L;
+            }
+            if (t.durability() != Durability.DURABILITY_MEMORY) {
+                gate.readLock().lock();
+                try (EntryLocks.Hold held = locks.lockEntries(List.of(id))) {
+                    Stored current = indexedRow(t, id.mapKey());
+                    return current == null ? 0L : current.revision;
+                } finally {
+                    gate.readLock().unlock();
+                }
+            }
+        }
+        Long r = revisions.get(revisionKey(id));
         return r == null ? 0L : r;
     }
 
@@ -547,6 +563,9 @@ public final class RecordStore {
             entries.add(op.entry);
             owed = higher(higher(owed, op.durability), op.type.durability());
         }
+        if (localIndex != null && owed == Durability.DURABILITY_REMOTE) {
+            throw new ProtoException(ProtoException.FAILED_PRECONDITION, "local journal has no second site");
+        }
 
         catchUp(traceId);
         gate.readLock().lock();
@@ -576,9 +595,10 @@ public final class RecordStore {
         List<Message> stored = new ArrayList<>(ops.size());
         for (int i = 0; i < ops.size(); i++) {
             WriteOp op = ops.get(i);
-            Message row = readRow(op.type, op.entry);
+            Stored current = readRow(op.type, op.entry, op.expectedRevision != null);
+            Message row = current == null ? null : current.row;
             check(op, row, i, ops.size());
-            checkUnchanged(op, row, i, ops.size());
+            checkUnchanged(op, current, i, ops.size());
             stored.add(row);
         }
 
@@ -711,20 +731,27 @@ public final class RecordStore {
 
     // Called with the entry locked. A conditional write must observe the same
     // row and revision as Get, including after an idle eviction.
-    private Message readRow(RecordType type, EntryId id) {
-        String key = id.mapKey();
-        Message cached = map(type).get(key);
-        if (localIndex == null || type.durability() == Durability.DURABILITY_MEMORY) {
-            return cached;
-        }
+    private Stored indexedRow(RecordType type, String key) {
         requireReadable();
-        Stored durable;
         try {
-            durable = localIndex.get(type, key);
+            return localIndex.get(type, key);
         } catch (RuntimeException failure) {
             inSync = false;
             throw new ProtoException(ProtoException.UNAVAILABLE, "local index read failed; recovery required", failure);
         }
+    }
+
+    private Stored readRow(RecordType type, EntryId id, boolean needRevision) {
+        String key = id.mapKey();
+        Message cached = map(type).get(key);
+        if (localIndex == null || type.durability() == Durability.DURABILITY_MEMORY) {
+            if (cached == null) {
+                return null;
+            }
+            Long revision = needRevision ? revisions.get(revisionKey(id)) : null;
+            return new Stored(cached, revision == null ? 0L : revision);
+        }
+        Stored durable = indexedRow(type, key);
         String revisionKey = revisionKey(id);
         if (durable == null) {
             if (cached != null) {
@@ -736,11 +763,11 @@ public final class RecordStore {
             return null;
         }
         if (durable.row.equals(cached) && Long.valueOf(durable.revision).equals(revisions.get(revisionKey))) {
-            return cached;
+            return durable;
         }
         map(type).set(key, durable.row);
         revisions.set(revisionKey, durable.revision);
-        return durable.row;
+        return durable;
     }
 
     /** Refuses op {@code i} unless its condition holds against {@code row}. */
@@ -778,18 +805,19 @@ public final class RecordStore {
      * ReplaceIfUnchanged's comparison, made against the stored revision as well
      * as the row; called with the entry locked.
      */
-    private void checkUnchanged(WriteOp op, Message row, int i, int n) throws ProtoException {
+    private static void checkUnchanged(WriteOp op, Stored stored, int i, int n) throws ProtoException {
         if (op.kind != WriteOp.Kind.REPLACE_IF_UNCHANGED) {
             return;
         }
         String at = n == 1 ? "" : "op " + i + ": ";
         if (op.expectedRevision != null) {
-            Long current = revisions.get(revisionKey(op.entry));
+            // Stored uses zero for a missing revision. Preserve the original map diagnostic.
+            Long current = stored.revision == 0 ? null : stored.revision;
             if (current == null || current.longValue() != op.expectedRevision) {
                 throw new ProtoException(ProtoException.ABORTED, at + op.entry + " changed: revision "
                         + current + ", expected " + op.expectedRevision);
             }
-        } else if (op.expectedItem != null && !op.expectedItem.equals(row)) {
+        } else if (op.expectedItem != null && !op.expectedItem.equals(stored.row)) {
             throw new ProtoException(ProtoException.ABORTED, at + op.entry + " changed: the stored row"
                     + " is not the expected one");
         }
@@ -884,12 +912,12 @@ public final class RecordStore {
             gate.readLock().lock();
         }
         try (EntryLocks.Hold held = locks.lockEntries(List.of(id))) {
-            Message row = readRow(t, id);
+            Stored current = readRow(t, id, true);
+            Message row = current == null ? null : current.row;
             if (row == null || (namespace != null && !namespace.isEmpty() && !namespace.equals(t.namespaceOf(row)))) {
                 throw new ProtoException(ProtoException.NOT_FOUND, id + " not found");
             }
-            Long revision = revisions.get(revisionKey(id));
-            return new Stored(row, revision == null ? 0L : revision);
+            return current;
         } finally {
             if (localIndex != null) {
                 gate.readLock().unlock();

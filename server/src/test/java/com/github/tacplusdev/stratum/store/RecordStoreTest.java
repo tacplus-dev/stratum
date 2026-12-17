@@ -183,20 +183,84 @@ class RecordStoreTest {
     }
 
     @Test
+    void localRemoteRefusalDoesNotSequence(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume) throws Exception {
+        RecordStore s = started(new LocalRedoLog(volume));
+        long first = write(s, insert(cert("a", 1)));
+        long next = s.nextSeq();
+        var remote = ops(put(cert("b", 2))).toBuilder()
+                .setDurability(Query.RecordDurability.RECORD_DURABILITY_REMOTE).build();
+        assertEquals(ProtoException.FAILED_PRECONDITION, code(() -> s.apply(remote)));
+        assertEquals(next, s.nextSeq());
+        assertTrue(s.inSync());
+        assertTrue(s.readable());
+        assertNull(rows(s).get("b"));
+        assertEquals(first + 1, write(s, replace(cert("a", 3), first)));
+        assertEquals(next + 1, s.nextSeq());
+    }
+
+    @Test
+    void localRevisionSurvivesEviction(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume) throws Exception {
+        RecordStore s = started(new LocalRedoLog(volume));
+        var key = StratumRecordTypes.letsEncryptCertKey("a");
+        String revisionKey = RecordStore.revisionKey(new EntryId(TYPE, key));
+        IMap<String, Long> revisions = s.hazelcast().getMap(RecordStore.REVISIONS_MAP);
+        long first = write(s, insert(cert("a", 1)));
+        assertTrue(rows(s).evict("a"));
+        assertTrue(revisions.evict(revisionKey));
+        assertEquals(first, s.revision(TYPE, key));
+        assertNull(rows(s).get("a"), "a revision lookup must not warm the row cache");
+        revisions.set(revisionKey, first + 10);
+        assertEquals(first, s.revision(TYPE, key));
+        assertEquals(first, s.get(TYPE, key, NS, "").revision);
+        revisions.set(revisionKey, first + 10);
+        long current = write(s, replace(cert("a", 2), first));
+        assertEquals(current, s.revision(TYPE, key));
+        write(s, delete("a"));
+        revisions.set(revisionKey, current);
+        assertEquals(0, s.revision(TYPE, key));
+    }
+
+    // Return a stale revision even after cache repair to expose a second map read.
+    private static final class StaleRevision implements com.hazelcast.map.MapInterceptor {
+        public Object interceptGet(Object value) { return 999L; }
+        public void afterGet(Object value) {}
+        public Object interceptPut(Object oldValue, Object newValue) { return null; }
+        public void afterPut(Object value) {}
+        public Object interceptRemove(Object value) { return null; }
+        public void afterRemove(Object value) {}
+    }
+
+    @Test
+    void localGetAndReplaceUseTheIndexedPair(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        RecordStore s = started(new LocalRedoLog(volume));
+        var key = StratumRecordTypes.letsEncryptCertKey("a");
+        long first = write(s, insert(cert("a", 1)));
+        IMap<String, Long> revisions = s.hazelcast().getMap(RecordStore.REVISIONS_MAP);
+        revisions.addInterceptor(new StaleRevision());
+        assertEquals(999L, revisions.get(RecordStore.revisionKey(new EntryId(TYPE, key))));
+        assertEquals(first, s.get(TYPE, key, NS, "").revision);
+        assertEquals(ProtoException.ABORTED, code(() -> write(s, replace(cert("a", 2), 999))));
+        assertEquals(first + 1, write(s, replace(cert("a", 2), first)));
+    }
+
+    @Test
     void failedRebuildAfterSuccessfulReadsLocksOutStaleCache(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
             throws Exception {
         RecordStore s = started(new LocalRedoLog(volume));
         write(s, insert(cert("a", 1)));
         var key = StratumRecordTypes.letsEncryptCertKey("a");
         assertEquals(cert("a", 1), s.get(TYPE, key, NS, "").row);
-        // Refusing REMOTE disarms the local writer, so the next catch-up must rebuild.
-        var remote = ops(put(cert("b", 2))).toBuilder()
-                .setDurability(Query.RecordDurability.RECORD_DURABILITY_REMOTE).build();
-        assertEquals(ProtoException.FAILED_PRECONDITION, code(() -> s.apply(remote)));
+        // A lost journal disarms the local writer. Restore its inode with a corrupt tail.
+        var journal = volume.resolve(LocalRedoLog.JOURNAL);
+        var moved = java.nio.file.Files.move(journal, volume.resolve("displaced"));
+        assertEquals(ProtoException.UNAVAILABLE, code(() -> write(s, insert(cert("b", 2)))));
+        java.nio.file.Files.move(moved, journal);
         java.nio.file.Files.writeString(volume.resolve(LocalRedoLog.JOURNAL), "broken\n",
                 java.nio.file.StandardOpenOption.APPEND);
         assertEquals(ProtoException.UNAVAILABLE, code(s::catchUp));
         assertFalse(s.readable());
+        assertEquals(ProtoException.UNAVAILABLE, code(() -> s.revision(TYPE, key)));
         assertEquals(ProtoException.UNAVAILABLE, code(() -> s.get(TYPE, key, NS, "")));
         assertEquals(ProtoException.UNAVAILABLE, code(() -> write(s, insert(cert("a", 2)))));
     }
@@ -820,5 +884,16 @@ class RecordStoreTest {
             }
             Thread.sleep(20);
         }
+    }
+
+    @Test
+    void missingRevisionKeepsTheMapDiagnostic() throws Exception {
+        RecordStore s = started(new InMemoryRedoLog());
+        long first = write(s, insert(cert("a", 1)));
+        var key = StratumRecordTypes.letsEncryptCertKey("a");
+        s.hazelcast().getMap(RecordStore.REVISIONS_MAP).delete(RecordStore.revisionKey(new EntryId(TYPE, key)));
+        ProtoException failure = assertThrows(ProtoException.class, () -> write(s, replace(cert("a", 2), first)));
+        assertEquals(ProtoException.ABORTED, failure.getCode());
+        assertTrue(failure.getMessage().contains("revision null, expected " + first), failure.getMessage());
     }
 }
