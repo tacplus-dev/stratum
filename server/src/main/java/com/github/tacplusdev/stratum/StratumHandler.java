@@ -260,6 +260,9 @@ public class StratumHandler extends StratumVServiceBase {
      * nobody holding it.
      */
     private synchronized void applyConfig(Stratum.Config cfg) {
+        if (cfg.hasLocalJournal()) {
+            throw new IllegalStateException("local_journal requires a Stratum build with local journal support");
+        }
         Duration ackTimeout = Duration.ofMillis(cfg.getWriteAckTimeoutMs());
         if (store != null) {
             store.setAckTimeout(ackTimeout);
