@@ -41,6 +41,7 @@ import com.github.tacplusdev.stratum.model.types.services.letsencrypt.Letsencryp
 import com.github.tacplusdev.stratum.model.types.services.letsencrypt.Letsencrypt.LetsEncryptCert;
 import com.github.tacplusdev.stratum.model.types.sys.configpush.Configpush;
 import com.github.tacplusdev.stratum.model.types.sys.errors.ProtoException;
+import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoAppend;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoChange;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoOp;
 import com.github.tacplusdev.stratum.model.types.vservices.query.Query;
@@ -101,6 +102,59 @@ class RecordStoreTest {
         RecordStore s = store(member(), redo, Duration.ofSeconds(5));
         s.catchUp();
         return s;
+    }
+
+    private static void failAppendAndReplay(RecordStore store, java.nio.file.Path volume) throws Exception {
+        var journal = volume.resolve(LocalRedoLog.JOURNAL);
+        var moved = java.nio.file.Files.move(journal, volume.resolve("displaced"));
+        assertEquals(ProtoException.UNAVAILABLE, code(() -> write(store, insert(cert("b", 2)))));
+        java.nio.file.Files.move(moved, journal);
+        store.catchUp();
+    }
+
+    @Test
+    void watchMustRelistEvenAtLastReservedRevision(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var first = started(new LocalRedoLog(volume));
+        long reserved = write(first, insert(cert("a", 1))) + RecordStore.REVISION_FLOOR_STEP;
+        first.shutdown();
+        members.get(0).shutdown();
+
+        var recovered = started(new LocalRedoLog(volume));
+        assertEquals(ProtoException.OUT_OF_RANGE, code(() -> recovered.watchRevision(reserved, () -> 0)));
+        long fresh = recovered.watchRevision(0, () -> 0);
+        assertTrue(fresh > reserved);
+        assertEquals(fresh, recovered.watchRevision(fresh, () -> 0));
+
+        // Replay the same durable content after a failed append. A warm
+        // catch-up must not issue a cursor a cold restart could then reuse.
+        failAppendAndReplay(recovered, volume);
+        long warm = recovered.watchRevision(0, () -> 0);
+        recovered.shutdown();
+        members.get(1).shutdown();
+
+        var cold = started(new LocalRedoLog(volume));
+        assertEquals(warm, cold.watchRevision(warm, () -> 0));
+        assertTrue(write(cold, put(cert("a", 2))) > warm);
+        assertEquals(fresh, warm);
+    }
+
+    @Test
+    void warmRecoveryMarkerMustExpireWhenMemoryRowsCanDisappear(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path volume) throws Exception {
+        var first = started(new LocalRedoLog(volume));
+        long revision = write(first, insert(cert("a", 1)));
+        failAppendAndReplay(first, volume);
+        long warm = first.watchRevision(0, () -> 0);
+        assertTrue(warm >= revision);
+        first.shutdown();
+        members.get(0).shutdown();
+
+        // Warm snapshots can include unlogged rows. After losing the maps,
+        // even an unchanged journal cannot prove that snapshot still holds.
+        var cold = started(new LocalRedoLog(volume));
+        assertEquals(ProtoException.OUT_OF_RANGE, code(() -> cold.watchRevision(warm, () -> 0)));
+        assertTrue(cold.watchRevision(0, () -> 0) > warm);
     }
 
     @Test
@@ -747,7 +801,7 @@ class RecordStoreTest {
                 .setOp(RedoOp.REDO_OP_PUT).setValue(c.toByteString()).setRevision(revision).build();
     }
 
-    private static RedoChange deleteChange(String id, long revision) {
+    static RedoChange deleteChange(String id, long revision) {
         return RedoChange.newBuilder().setRecordType(TYPE)
                 .setKey(StratumRecordTypes.letsEncryptCertKey(id))
                 .setOp(RedoOp.REDO_OP_DELETE).setRevision(revision).build();
@@ -995,6 +1049,52 @@ class RecordStoreTest {
             }
             Thread.sleep(20);
         }
+    }
+
+    @Test
+    @Timeout(30)
+    void coldReplayCannotSkipADelete(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var first = started(new LocalRedoLog(volume));
+        write(first, insert(cert("a", 1)));
+        long revision = write(first, insert(cert("b", 2)));
+        first.shutdown();
+        members.get(0).shutdown();
+
+        var reopened = new LocalRedoLog(volume);
+        var s = started(reopened);
+        // The first write after a cold start raises the durable floor, as it
+        // does ahead of every operation a real sequencer can leave unapplied.
+        var watch = s.feed().watch(TYPE, NS);
+        long live = write(s, put(cert("b", 2)));
+        assertTrue(live > revision + RecordStore.REVISION_FLOOR_STEP);
+        assertEquals(live, watch.next().revision);
+        assertTrue(rows(s).evict("a"));
+        assertTrue(rows(s).evict("b"));
+        var snapshot = new ArrayList<LetsEncryptCert>();
+        long cursor = s.watchRevision(0, () -> s.scanSnapshot(TYPE, LetsEncryptCert.class, snapshot));
+        assertEquals(live, cursor);
+        assertEquals(2, snapshot.size());
+        assertTrue(snapshot.containsAll(List.of(cert("a", 1), cert("b", 2))));
+        assertTrue(rows(s).isEmpty());
+
+        // A forced but unapplied operation. The deleted row is absent from the
+        // cache, so the log key alone cannot identify its watch namespace.
+        var local = new StratumRecordTypes().byName(TYPE).durability();
+        reopened.append(RedoAppend.newBuilder().setDurability(local).setSeq(s.nextSeq())
+                .addChanges(deleteChange("a", live + 1))
+                .addChanges(putChange(cert("b", 3), live + 2)).build()).join();
+        assertEquals(ProtoException.UNAVAILABLE, code(() -> write(s, put(cert("c", 4)))));
+        s.catchUp();
+        var ended = assertThrows(io.grpc.StatusRuntimeException.class, watch::next);
+        assertEquals(io.grpc.Status.Code.UNAVAILABLE, ended.getStatus().getCode());
+        // The snapshot cursor predates the applied delete: resuming from it must relist.
+        assertEquals(ProtoException.OUT_OF_RANGE, code(() -> s.watchRevision(cursor, () -> 0)));
+        assertTrue(rows(s).evict("b"));
+        snapshot.clear();
+        assertEquals(live + 2, s.scanSnapshot(TYPE, LetsEncryptCert.class, snapshot));
+        assertEquals(List.of(cert("b", 3)), snapshot);
+        assertTrue(rows(s).isEmpty());
     }
 
     @Test

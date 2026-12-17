@@ -38,6 +38,7 @@ import io.grpc.stub.MetadataUtils;
 
 import com.github.tacplusdev.stratum.hazelcast.MemberNetwork;
 import com.github.tacplusdev.stratum.hazelcast.StratumMapConfig;
+import com.github.tacplusdev.stratum.model.chassis.collection.CollectionRuntime;
 import com.github.tacplusdev.stratum.model.chassis.grpcserver.Authorizer;
 import com.github.tacplusdev.stratum.model.chassis.servicemanager.Auth;
 import com.github.tacplusdev.stratum.model.chassis.token.TokenWrapper;
@@ -48,7 +49,9 @@ import com.github.tacplusdev.stratum.model.types.sys.errors.ProtoException;
 import com.github.tacplusdev.stratum.model.types.vservices.query.Query;
 import com.github.tacplusdev.stratum.model.types.vservices.query.RecordMapGrpc;
 import com.github.tacplusdev.stratum.store.InMemoryRedoLog;
+import com.github.tacplusdev.stratum.store.LocalJournalFixture;
 import com.github.tacplusdev.stratum.store.RecordStore;
+import com.github.tacplusdev.stratum.store.RedoLog;
 
 /**
  * The record write surface over real gRPC, through the generated RecordMap
@@ -96,12 +99,16 @@ class RecordWriteSurfaceE2ETest {
 
     @BeforeAll
     static void up() throws Exception {
+        redo = new InMemoryRedoLog();
+        start(redo);
+    }
+
+    private static void start(RedoLog journal) throws Exception {
         Config cfg = StratumMapConfig.build(TID, MemberNetwork.alone(new InetSocketAddress("127.0.0.1", 5701)), 1, null);
         cfg.setClusterName("stratum-write-e2e-" + UUID.randomUUID());
         cfg.getNetworkConfig().setPort(5851).setPortAutoIncrement(true);
         hz = Hazelcast.newHazelcastInstance(cfg);
-        redo = new InMemoryRedoLog();
-        store = new RecordStore(hz, new StratumRecordTypes(), redo, Duration.ofSeconds(2));
+        store = new RecordStore(hz, new StratumRecordTypes(), journal, Duration.ofSeconds(2));
         store.catchUp();
         StratumStores stores = new StratumStores(hz);
 
@@ -139,6 +146,11 @@ class RecordWriteSurfaceE2ETest {
         if (server != null) server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
         if (store != null) store.shutdown();
         if (hz != null) hz.shutdown();
+        // The local-journal tests rebuild these; a failed rebuild must not shut one down twice.
+        channel = null;
+        server = null;
+        store = null;
+        hz = null;
     }
 
     private static Status.Code code(Runnable call) {
@@ -206,6 +218,162 @@ class RecordWriteSurfaceE2ETest {
                 .build())));
         assertEquals(Status.Code.NOT_FOUND, code(() -> tenant.getLetsEncryptCert(
                 Query.GetLetsEncryptCertRequest.newBuilder().setTargetTenant(TID).setCertSetId("ap-a").build())));
+    }
+
+    @Test
+    @org.junit.jupiter.api.Timeout(30)
+    void warmReplayInvalidatesWatchAndResume(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        down();
+        try {
+            var journal = LocalJournalFixture.open(volume);
+            start(journal);
+            var req = Query.WatchLetsEncryptCertChangesRequest.newBuilder().setTargetTenant(TID);
+            var watch = tenant.withDeadlineAfter(10, TimeUnit.SECONDS).watchLetsEncryptCertChanges(req.build());
+            assertTrue(watch.next().hasSnapshotDone());
+            var before = tenant.putLetsEncryptCert(Query.PutLetsEncryptCertRequest.newBuilder()
+                    .setTargetTenant(TID).setItem(cert("cold", 1)).build());
+            assertEquals(before.getRevision(), watch.next().getDelta().getRevision());
+            assertTrue(hz.getMap("letsencrypt.LetsEncryptCert").evict("cold"));
+
+            // This append succeeded without applying to the map. On the next
+            // write, the sequencer discovers the gap and must catch up.
+            LocalJournalFixture.appendDelete(store, journal, "cold", before.getRevision() + 1);
+            assertEquals(Status.Code.UNAVAILABLE, code(() -> tenant.putLetsEncryptCert(
+                    Query.PutLetsEncryptCertRequest.newBuilder().setTargetTenant(TID).setItem(cert("b", 2)).build())));
+            store.catchUp();
+            // The generated drain closes the RPC when its source ends.
+            // The next request must reject the stale cursor explicitly.
+            assertFalse(watch.hasNext());
+            var stale = req.setFromRevision(before.getRevision()).build();
+            assertEquals(Status.Code.OUT_OF_RANGE, code(() -> tenant.withDeadlineAfter(3, TimeUnit.SECONDS)
+                    .watchLetsEncryptCertChanges(stale).next()));
+
+            Context.CancellableContext ctx = Context.current().withCancellation();
+            try {
+                var fresh = ctx.call(() -> tenant.withDeadlineAfter(5, TimeUnit.SECONDS)
+                        .watchLetsEncryptCertChanges(req.clearFromRevision().build()));
+                var end = fresh.next();
+                assertTrue(end.hasSnapshotDone());
+                assertTrue(end.getSnapshotDone() > before.getRevision());
+                var next = tenant.putLetsEncryptCert(Query.PutLetsEncryptCertRequest.newBuilder()
+                        .setTargetTenant(TID).setItem(cert("next", 2)).build());
+                assertEquals(next.getRevision(), fresh.next().getDelta().getRevision());
+            } finally {
+                ctx.cancel(null);
+            }
+        } finally {
+            down();
+            up();
+        }
+    }
+
+    @Test
+    @org.junit.jupiter.api.Timeout(30)
+    void coldDeleteRequiresRelistAfterRestart(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        down();
+        try {
+            start(LocalJournalFixture.open(volume));
+            var before = tenant.putLetsEncryptCert(Query.PutLetsEncryptCertRequest.newBuilder()
+                    .setTargetTenant(TID).setItem(cert("cold", 1)).build());
+            assertTrue(hz.getMap("letsencrypt.LetsEncryptCert").evict("cold"));
+            var deletion = tenant.deleteLetsEncryptCert(Query.DeleteLetsEncryptCertRequest.newBuilder()
+                    .setTargetTenant(TID).setCertSetId("cold").build());
+            down();
+            start(LocalJournalFixture.open(volume));
+
+            var req = Query.WatchLetsEncryptCertChangesRequest.newBuilder().setTargetTenant(TID);
+            var stale = req.setFromRevision(before.getRevision()).build();
+            assertEquals(Status.Code.OUT_OF_RANGE, code(() -> tenant.withDeadlineAfter(3, TimeUnit.SECONDS)
+                    .watchLetsEncryptCertChanges(stale).next()));
+
+            // A fresh list must be empty and advance beyond the deleted row.
+            Context.CancellableContext ctx = Context.current().withCancellation();
+            try {
+                var watch = ctx.call(() -> tenant.withDeadlineAfter(5, TimeUnit.SECONDS)
+                        .watchLetsEncryptCertChanges(req.clearFromRevision().build()));
+                var end = watch.next();
+                assertTrue(end.hasSnapshotDone());
+                assertTrue(end.getSnapshotDone() >= deletion.getRevision());
+                var resumed = ctx.call(() -> tenant.withDeadlineAfter(5, TimeUnit.SECONDS)
+                        .watchLetsEncryptCertChanges(req.setFromRevision(end.getSnapshotDone()).build()));
+                var next = tenant.putLetsEncryptCert(Query.PutLetsEncryptCertRequest.newBuilder()
+                        .setTargetTenant(TID).setItem(cert("next", 2)).build());
+                assertEquals(next.getRevision(), resumed.next().getDelta().getRevision());
+                assertEquals(next.getRevision(), watch.next().getDelta().getRevision());
+            } finally {
+                ctx.cancel(null);
+            }
+        } finally {
+            down();
+            up();
+        }
+    }
+
+    /**
+     * The generated server takes a watch's snapshot from the handler, then
+     * subscribes through its hub, whose drain reads the feed once per scope.
+     * A resetting replay can land between the two.
+     */
+    @Test
+    @org.junit.jupiter.api.Timeout(30)
+    void watchSnapshottedBeforeAResetEndsWhenItSubscribesAfter(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path volume) throws Exception {
+        down();
+        java.util.List<Iterator<Query.LetsEncryptCertWatchChange>> opened = new java.util.ArrayList<>();
+        try {
+            var journal = LocalJournalFixture.open(volume);
+            start(journal);
+            StratumStores stores = new StratumStores(hz);
+            java.util.Map<String, StratumRecordMaps.Handle> registry = new java.util.concurrent.ConcurrentHashMap<>();
+            var plane = new StratumRecordMaps(() -> stores, () -> store, () -> registry);
+            var req = Query.WatchLetsEncryptCertChangesRequest.newBuilder()
+                    .setTargetTenant(TID).setNamespace(TENANT).build();
+            var before = tenant.putLetsEncryptCert(Query.PutLetsEncryptCertRequest.newBuilder()
+                    .setTargetTenant(TID).setItem(cert("cold", 1)).build());
+            assertTrue(hz.getMap("letsencrypt.LetsEncryptCert").evict("cold"));
+            // Both snapshots hold the row the replay below deletes.
+            var alone = plane.watchLetsEncryptCertChanges(null, req);
+            var joining = plane.watchLetsEncryptCertChanges(null, req);
+
+            Iterator<?> probe = store.feed().watch("letsencrypt.LetsEncryptCert", null);
+            LocalJournalFixture.appendDelete(store, journal, "cold", before.getRevision() + 1);
+            assertEquals(Status.Code.UNAVAILABLE, code(() -> tenant.putLetsEncryptCert(
+                    Query.PutLetsEncryptCertRequest.newBuilder().setTargetTenant(TID).setItem(cert("b", 2)).build())));
+            store.catchUp();
+            // The reset has reached this member's feed.
+            assertThrows(StatusRuntimeException.class, () -> {
+                while (probe.hasNext()) {
+                    probe.next();
+                }
+            });
+
+            // A quiet scope: the stale watch's own drain subscribes after the reset.
+            var hub = new CollectionRuntime.WatchHub<Query.LetsEncryptCertWatchChange>(1024, 300);
+            var staleAlone = hub.watch(alone.scope, alone.revision, alone.changes, c -> c.getRevision());
+            opened.add(staleAlone);
+            assertFalse(CompletableFuture.supplyAsync(staleAlone::hasNext).get(5, TimeUnit.SECONDS));
+
+            // A fresh watch's drain is live: the stale one must not share it.
+            var shared = new CollectionRuntime.WatchHub<Query.LetsEncryptCertWatchChange>(1024, 300);
+            var fresh = plane.watchLetsEncryptCertChanges(null, req);
+            var freshChanges = shared.watch(fresh.scope, fresh.revision, fresh.changes, c -> c.getRevision());
+            opened.add(freshChanges);
+            var staleJoining = shared.watch(joining.scope, joining.revision, joining.changes, c -> c.getRevision());
+            opened.add(staleJoining);
+            assertFalse(CompletableFuture.supplyAsync(staleJoining::hasNext).get(5, TimeUnit.SECONDS));
+
+            var next = tenant.putLetsEncryptCert(Query.PutLetsEncryptCertRequest.newBuilder()
+                    .setTargetTenant(TID).setItem(cert("next", 2)).build());
+            assertEquals(next.getRevision(), freshChanges.next().getRevision());
+        } finally {
+            for (Iterator<Query.LetsEncryptCertWatchChange> it : opened) {
+                ((AutoCloseable) it).close();
+            }
+            down();
+            up();
+        }
     }
 
     @Test
