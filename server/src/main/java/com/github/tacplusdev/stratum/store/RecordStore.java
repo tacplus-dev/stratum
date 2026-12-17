@@ -127,6 +127,7 @@ public final class RecordStore {
     private final HazelcastInstance hz;
     private final RecordTypes types;
     private final RedoLog redo;
+    private final LocalRecordIndex localIndex;
     private volatile long ackTimeoutMs;
     private final EntryLocks locks;
     private final Consumer<String> onSequencerWork;
@@ -164,6 +165,7 @@ public final class RecordStore {
         this.hz = hz;
         this.types = types;
         this.redo = redo;
+        this.localIndex = redo instanceof LocalRedoLog local ? local.newIndex(types) : null;
         this.ackTimeoutMs = ackTimeout.toMillis();
         this.locks = locks;
         this.onSequencerWork = onSequencerWork;
@@ -212,12 +214,13 @@ public final class RecordStore {
         return !members.isEmpty() && members.iterator().next().localMember();
     }
 
-    /**
-     * Whether the store has replayed the tenant since the cluster started, which
-     * is what makes a read answerable. Raised once by the sequencer's first
-     * catch-up and never lowered: a later sequencer's catch-up only adds a tail.
-     */
+    /** Local reads also require a completely rebuilt, synchronized index. */
     public boolean readable() {
+        return (localIndex == null || inSync) && hasReplayed();
+    }
+
+    /** Whether this member or a prior sequencer has finished the first replay. */
+    private boolean hasReplayed() {
         if (!readable) {
             Long r = meta.get(REPLAYED);
             readable = r != null && r == 1L;
@@ -235,11 +238,24 @@ public final class RecordStore {
 
     /** Rows held across every record type. */
     public long rowCount() {
-        long n = 0;
-        for (RecordType t : types.all()) {
-            n += map(t).size();
+        if (localIndex != null) {
+            gate.writeLock().lock();
         }
-        return n;
+        try {
+            if (localIndex != null) {
+                requireReadable();
+            }
+            long n = 0;
+            for (RecordType t : types.all()) {
+                n += localIndex == null || t.durability() == Durability.DURABILITY_MEMORY
+                        ? map(t).size() : localIndex.size(t);
+            }
+            return n;
+        } finally {
+            if (localIndex != null) {
+                gate.writeLock().unlock();
+            }
+        }
     }
 
     private IMap<String, Message> map(RecordType t) {
@@ -296,12 +312,25 @@ public final class RecordStore {
     private void replayLocked(String traceId) throws ProtoException {
         long applied = meta.getOrDefault(APPLIED_SEQ, 0L);
         long lastRevision = meta.getOrDefault(LAST_REVISION, 0L);
-        boolean fresh = applied == 0 && !readable();
+        boolean fresh = applied == 0 && !hasReplayed();
         redo.reset();
         Replay r = new Replay(applied, fresh);
         long started = System.currentTimeMillis();
         try {
-            redo.replay(traceId, r::entry);
+            if (localIndex == null) {
+                redo.replay(traceId, r::entry);
+            } else {
+                // Rebuild from every operation, including those already applied to
+                // Hazelcast. Do not deliver cache or Watch changes if indexing fails.
+                localIndex.close();
+                List<RedoReplayEntry> recovered = new ArrayList<>();
+                redo.replay(traceId, recovered::add);
+                for (RedoReplayEntry entry : recovered) {
+                    localIndex.stage(entry.getChangesList());
+                }
+                localIndex.publish();
+                recovered.forEach(r::entry);
+            }
             r.end();
         } catch (RuntimeException e) {
             throw new ProtoException(ProtoException.UNAVAILABLE,
@@ -547,7 +576,7 @@ public final class RecordStore {
         List<Message> stored = new ArrayList<>(ops.size());
         for (int i = 0; i < ops.size(); i++) {
             WriteOp op = ops.get(i);
-            Message row = map(op.type).get(op.entry.mapKey());
+            Message row = readRow(op.type, op.entry);
             check(op, row, i, ops.size());
             checkUnchanged(op, row, i, ops.size());
             stored.add(row);
@@ -627,6 +656,15 @@ public final class RecordStore {
                 throw new ProtoException(ProtoException.UNAVAILABLE, "an earlier write was refused and the store"
                         + " replays before it applies more; this write's outcome is decided by that replay");
             }
+            if (localIndex != null && logged) {
+                try {
+                    localIndex.stage(redoChanges);
+                    localIndex.publish();
+                } catch (RuntimeException failure) {
+                    throw new ProtoException(ProtoException.UNAVAILABLE,
+                            "local index publication failed after journal force; read back before retry", failure);
+                }
+            }
             List<ChangeFeed.Change> out = new ArrayList<>(ops.size());
             Query.RecordApplyResponse.Builder response = Query.RecordApplyResponse.newBuilder();
             Query.RecordDurability level = Query.RecordDurability.forNumber(owed.getNumber());
@@ -669,6 +707,40 @@ public final class RecordStore {
                 Thread.currentThread().interrupt();
             }
         }
+    }
+
+    // Called with the entry locked. A conditional write must observe the same
+    // row and revision as Get, including after an idle eviction.
+    private Message readRow(RecordType type, EntryId id) {
+        String key = id.mapKey();
+        Message cached = map(type).get(key);
+        if (localIndex == null || type.durability() == Durability.DURABILITY_MEMORY) {
+            return cached;
+        }
+        requireReadable();
+        Stored durable;
+        try {
+            durable = localIndex.get(type, key);
+        } catch (RuntimeException failure) {
+            inSync = false;
+            throw new ProtoException(ProtoException.UNAVAILABLE, "local index read failed; recovery required", failure);
+        }
+        String revisionKey = revisionKey(id);
+        if (durable == null) {
+            if (cached != null) {
+                map(type).delete(key);
+            }
+            if (revisions.containsKey(revisionKey)) {
+                revisions.delete(revisionKey);
+            }
+            return null;
+        }
+        if (durable.row.equals(cached) && Long.valueOf(durable.revision).equals(revisions.get(revisionKey))) {
+            return cached;
+        }
+        map(type).set(key, durable.row);
+        revisions.set(revisionKey, durable.revision);
+        return durable.row;
     }
 
     /** Refuses op {@code i} unless its condition holds against {@code row}. */
@@ -808,13 +880,20 @@ public final class RecordStore {
             throw new ProtoException(ProtoException.INVALID_ARGUMENT, "unknown record type " + type);
         }
         EntryId id = new EntryId(type, key);
+        if (localIndex != null) {
+            gate.readLock().lock();
+        }
         try (EntryLocks.Hold held = locks.lockEntries(List.of(id))) {
-            Message row = map(t).get(id.mapKey());
+            Message row = readRow(t, id);
             if (row == null || (namespace != null && !namespace.isEmpty() && !namespace.equals(t.namespaceOf(row)))) {
                 throw new ProtoException(ProtoException.NOT_FOUND, id + " not found");
             }
             Long revision = revisions.get(revisionKey(id));
             return new Stored(row, revision == null ? 0L : revision);
+        } finally {
+            if (localIndex != null) {
+                gate.readLock().unlock();
+            }
         }
     }
 
@@ -979,7 +1058,13 @@ public final class RecordStore {
             // The member is already down, and took both with it.
         }
         feed.endAll("the record store is shutting down");
-        redo.close();
+        try {
+            if (localIndex != null) {
+                localIndex.close();
+            }
+        } finally {
+            redo.close();
+        }
     }
 
     /** Test seam: the sequencer's next seq. */
