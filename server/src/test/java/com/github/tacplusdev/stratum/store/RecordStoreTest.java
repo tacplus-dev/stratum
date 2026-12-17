@@ -30,7 +30,11 @@ import com.hazelcast.core.Hazelcast;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.map.IMap;
 
+import com.github.tacplusdev.stratum.StratumRecordMaps;
 import com.github.tacplusdev.stratum.StratumRecordTypes;
+import com.github.tacplusdev.stratum.StratumStores;
+import com.github.tacplusdev.stratum.model.chassis.collection.CollectionRuntime;
+import com.github.tacplusdev.stratum.model.chassis.servicemanager.Caller;
 import com.github.tacplusdev.stratum.hazelcast.MemberNetwork;
 import com.github.tacplusdev.stratum.hazelcast.StratumMapConfig;
 import com.github.tacplusdev.stratum.model.types.services.letsencrypt.Letsencrypt.CertMagicState;
@@ -263,6 +267,113 @@ class RecordStoreTest {
         assertEquals(ProtoException.UNAVAILABLE, code(() -> s.revision(TYPE, key)));
         assertEquals(ProtoException.UNAVAILABLE, code(() -> s.get(TYPE, key, NS, "")));
         assertEquals(ProtoException.UNAVAILABLE, code(() -> write(s, insert(cert("a", 2)))));
+    }
+
+    @Test
+    @Timeout(30)
+    void snapshotRevisionSharesThePinnedRow(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        RecordStore s = started(new LocalRedoLog(volume));
+        long first = write(s, insert(cert("a", 1)));
+        assertTrue(rows(s).evict("a"));
+        List<LetsEncryptCert> snapshot = new ArrayList<>() {
+            @Override
+            public boolean add(LetsEncryptCert row) {
+                boolean added = super.add(row);
+                CompletableFuture.runAsync(() -> write(s, replace(cert("a", 2), first)))
+                        .orTimeout(10, TimeUnit.SECONDS).join();
+                return added;
+            }
+        };
+        long revision = s.scanSnapshot(TYPE, LetsEncryptCert.class, snapshot);
+        assertEquals(List.of(cert("a", 1)), snapshot);
+        assertEquals(first, revision, "an update after capture must not advance the snapshot cursor");
+        List<LetsEncryptCert> next = new ArrayList<>();
+        assertEquals(first + 1, s.scanSnapshot(TYPE, LetsEncryptCert.class, next));
+        assertEquals(List.of(cert("a", 2)), next);
+        long deleted = write(s, delete("a"));
+        waitFor(() -> s.feed().lastRevision(TYPE) == deleted);
+        next.clear();
+        assertEquals(deleted, s.scanSnapshot(TYPE, LetsEncryptCert.class, next),
+                "an empty snapshot still carries the feed revision");
+        assertTrue(next.isEmpty());
+    }
+
+    @Test
+    void generatedScansIncludeColdRowsWithoutWarmingThem(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        RecordStore s = started(new LocalRedoLog(volume));
+        write(s, insert(cert("b", 2)));
+        write(s, insert(cert("a", 1)));
+        write(s, insert(cert("other", NS + "/team", 3)));
+        write(s, insert(cert("gone", 4)));
+        write(s, delete("gone"));
+        assertTrue(rows(s).evict("a"));
+        assertTrue(rows(s).evict("other"));
+        var registry = new java.util.HashMap<String, StratumRecordMaps.Handle>();
+        var plane = new StratumRecordMaps(() -> new StratumStores(s.hazelcast()), () -> s, () -> registry);
+        var caller = new Caller("{\"namespace\":\"" + NS + "\",\"sub\":\"owner\"}", "");
+        var handle = plane.createLetsEncryptCertQuery(caller, Query.OpenLetsEncryptCertQueryRequest.getDefaultInstance());
+        assertEquals(2, plane.getLetsEncryptCertCount(caller, handle).getCount());
+        var request = Query.PullLetsEncryptCertRequest.newBuilder().setQueryId(handle.getQueryId()).build();
+        var page = plane.listLetsEncryptCert(caller, request, new CollectionRuntime.PageParams(10, null));
+        assertEquals(List.of(cert("a", 1), cert("b", 2)), page.items);
+        var watch = plane.watchLetsEncryptCert(caller, handle);
+        List<LetsEncryptCert> snapshot = new ArrayList<>();
+        watch.snapshot.forEachRemaining(snapshot::add);
+        assertEquals(java.util.Set.copyOf(page.items), java.util.Set.copyOf(snapshot));
+        assertEquals(2, snapshot.size());
+        snapshot.clear();
+        var changes = plane.watchLetsEncryptCertChanges(caller, Query.WatchLetsEncryptCertChangesRequest.newBuilder()
+                .setNamespace(NS).build());
+        changes.snapshot.forEachRemaining(snapshot::add);
+        assertEquals(2, snapshot.size());
+        assertEquals(java.util.Set.copyOf(page.items), java.util.Set.copyOf(snapshot));
+        assertEquals(2, plane.updateLetsEncryptCertQuery(caller, Query.RefineLetsEncryptCertRequest.newBuilder()
+                .setQueryId(handle.getQueryId()).build()).getSize());
+        assertEquals(1, rows(s).size(), "a scan must not warm the cache");
+    }
+
+    @Test
+    @Timeout(30)
+    void pinnedScanSurvivesRefreshAndReleasesOnCancellation(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        RecordStore s = started(new LocalRedoLog(volume));
+        s.apply(ops(insert(cert("a", 1)), insert(cert("b", 2))));
+        List<LetsEncryptCert> seen = new ArrayList<>();
+        long count = s.scan(TYPE, LetsEncryptCert.class, row -> true, row -> {
+            seen.add(row);
+            if (seen.size() == 1) {
+                CompletableFuture.runAsync(() -> s.apply(ops(put(cert("a", 3)), delete("b"), insert(cert("c", 4)))))
+                        .orTimeout(10, TimeUnit.SECONDS).join();
+            }
+        });
+        assertEquals(2, count);
+        assertEquals(java.util.Set.of(cert("a", 1), cert("b", 2)), java.util.Set.copyOf(seen));
+        seen.clear();
+        assertEquals(2, s.scan(TYPE, LetsEncryptCert.class, row -> true, seen::add));
+        assertEquals(java.util.Set.of(cert("a", 3), cert("c", 4)), java.util.Set.copyOf(seen));
+        try {
+            assertEquals(ProtoException.CANCELLED, code(() -> s.scan(TYPE, LetsEncryptCert.class,
+                    row -> true, row -> Thread.currentThread().interrupt())));
+        } finally {
+            Thread.interrupted();
+        }
+        assertEquals(2, s.scan(TYPE, LetsEncryptCert.class, row -> true, ignored -> {}));
+    }
+
+    @Test
+    void mapScanPreservesCancellationAndMapsUnexpectedErrors() throws Exception {
+        RecordStore s = started(new InMemoryRedoLog());
+        write(s, insert(cert("a", 1)));
+        try (var context = io.grpc.Context.current().withCancellation()) {
+            context.cancel(null);
+            context.run(() -> assertEquals(ProtoException.CANCELLED,
+                    code(() -> s.scan(TYPE, LetsEncryptCert.class, row -> true, ignored -> {}))));
+        }
+        assertEquals(ProtoException.INTERNAL, code(() -> s.scan(TYPE, LetsEncryptCert.class, row -> {
+            throw new IllegalStateException("unexpected scan failure");
+        }, ignored -> {})));
     }
 
     static LetsEncryptCert cert(String id, long expiresAt) {

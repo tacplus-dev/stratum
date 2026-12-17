@@ -107,11 +107,12 @@ class TenantSliceRecordTest {
                 + "Demoquery.WatchTenantSliceRecordChangesRequest req)"), src);
         assertTrue(src.contains("store.feed().watch(\"configpush.TenantSliceRecord\", null)"), src);
         // Its snapshot is at no revision below an entry's own, replayed or not.
-        assertTrue(src.contains("revision = Math.max(revision, store.revision(\"configpush.TenantSliceRecord\", "
-                + "StratumRecordTypes.tenantSliceRecordKey(ev.getSliceField())));"), src);
+        assertTrue(src.contains("long revision = store.scanSnapshot(\"configpush.TenantSliceRecord\", "
+                + "com.example.model.types.sys.configpush.Configpush.TenantSliceRecord.class, snapshot);"), src);
+        assertFalse(src.contains("store.revision("), src);
         // The query family scans every entry: there is no row namespace to pin to.
-        assertTrue(src.contains("for (com.example.model.types.sys.configpush.Configpush.TenantSliceRecord ev"
-                + " : stores().configpushTenantSliceRecord().values()) if (true) n++;"), src);
+        assertTrue(src.contains("store().scan(\"configpush.TenantSliceRecord\", "
+                + "com.example.model.types.sys.configpush.Configpush.TenantSliceRecord.class, ev -> true, ignored -> {});"), src);
         // Pages by the integer key in numeric order.
         assertTrue(src.contains("StratumHandler.pageSorted(matches, page, "
                 + "ev -> java.util.List.of(StratumHandler.i64Key(ev.getSliceField())));"), src);

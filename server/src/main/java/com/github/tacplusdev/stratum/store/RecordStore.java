@@ -18,8 +18,10 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -233,6 +235,79 @@ public final class RecordStore {
         if (!readable()) {
             throw new ProtoException(ProtoException.UNAVAILABLE,
                     "the record store has not replayed its tenant from the redo service yet");
+        }
+    }
+
+    /**
+     * One scan for a generated record predicate. Only matching rows reach the
+     * collector. Durable rows are never copied into Hazelcast by a scan.
+     */
+    public <T extends Message> long scan(String name, Class<T> rowClass,
+            Predicate<T> matches, Consumer<T> collect) throws ProtoException {
+        return scan(name, rowClass, matches, collect, null);
+    }
+
+    /** Capture a namespace-free Watch snapshot with its revision from the same pinned reader. */
+    public <T extends Message> long scanSnapshot(String name, Class<T> rowClass, List<T> snapshot) {
+        AtomicLong cursor = new AtomicLong(feed.lastRevision(name));
+        scan(name, rowClass, row -> true, snapshot::add, cursor);
+        RecordType type = types.byName(name);
+        if (localIndex == null || type.durability() == Durability.DURABILITY_MEMORY) {
+            // Map-backed records retain their existing post-scan revision lookup.
+            for (T row : snapshot) {
+                cursor.accumulateAndGet(revision(name, type.keyOf(row)), Math::max);
+            }
+        }
+        return cursor.get();
+    }
+
+    private <T extends Message> long scan(String name, Class<T> rowClass, Predicate<T> matches,
+            Consumer<T> collect, AtomicLong cursor) {
+        RecordType type = types.byName(name);
+        if (type == null) {
+            throw new ProtoException(ProtoException.INVALID_ARGUMENT, "unknown record type " + name);
+        }
+        Predicate<Message> visit = message -> {
+            if (Thread.currentThread().isInterrupted() || io.grpc.Context.current().isCancelled()) {
+                throw new ProtoException(ProtoException.CANCELLED, "record scan cancelled");
+            }
+            T row = rowClass.cast(message);
+            if (!matches.test(row)) {
+                return false;
+            }
+            collect.accept(row);
+            return true;
+        };
+        if (localIndex != null) {
+            gate.readLock().lock();
+        }
+        try {
+            requireReadable();
+            if (localIndex != null && type.durability() != Durability.DURABILITY_MEMORY) {
+                try {
+                    return localIndex.scan(type, current -> {
+                        if (!visit.test(current.row)) {
+                            return false;
+                        }
+                        if (cursor != null) {
+                            cursor.accumulateAndGet(current.revision, Math::max);
+                        }
+                        return true;
+                    });
+                } catch (java.io.UncheckedIOException failure) {
+                    inSync = false;
+                    throw new ProtoException(ProtoException.UNAVAILABLE, "local index scan failed", failure);
+                }
+            }
+            return map(type).values().stream().filter(visit).count();
+        } catch (ProtoException failure) {
+            throw failure;
+        } catch (RuntimeException failure) {
+            throw new ProtoException(ProtoException.INTERNAL, "record scan failed", failure);
+        } finally {
+            if (localIndex != null) {
+                gate.readLock().unlock();
+            }
         }
     }
 
@@ -1088,7 +1163,13 @@ public final class RecordStore {
         feed.endAll("the record store is shutting down");
         try {
             if (localIndex != null) {
-                localIndex.close();
+                gate.writeLock().lock();
+                try {
+                    inSync = false;
+                    localIndex.close();
+                } finally {
+                    gate.writeLock().unlock();
+                }
             }
         } finally {
             redo.close();
