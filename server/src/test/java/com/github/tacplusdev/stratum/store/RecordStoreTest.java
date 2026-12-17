@@ -93,10 +93,112 @@ class RecordStoreTest {
     }
 
     /** A replayed store of one member over {@code redo}. */
-    private RecordStore started(InMemoryRedoLog redo) throws ProtoException {
+    private RecordStore started(RedoLog redo) throws ProtoException {
         RecordStore s = store(member(), redo, Duration.ofSeconds(5));
         s.catchUp();
         return s;
+    }
+
+    @Test
+    void acknowledgedApplySurvivesLocalRestart(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume) throws Exception {
+        RecordStore first = started(new LocalRedoLog(volume));
+        Query.RecordApplyResponse ack = first.apply(ops(insert(cert("a", 1)), insert(cert("b", 2))));
+        long rev = ack.getResults(0).getRevision();
+        write(first, delete("b"));
+        first.shutdown();
+        members.get(0).shutdown();
+
+        RecordStore next = started(new LocalRedoLog(volume));
+        assertEquals(cert("a", 1), rows(next).get("a"));
+        assertNull(rows(next).get("b"));
+        assertEquals(rev, next.get(TYPE, StratumRecordTypes.letsEncryptCertKey("a"), NS, "").revision);
+        assertEquals(ProtoException.ALREADY_EXISTS, code(() -> write(next, insert(cert("a", 3)))));
+        assertTrue(write(next, replace(cert("a", 4), rev)) > ack.getResults(1).getRevision());
+    }
+
+    @Test
+    void evictedRowsKeepTheirRevisionsAndWriteConditions(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        RecordStore s = started(new LocalRedoLog(volume));
+        long initial = write(s, insert(cert("a", 1)));
+        var key = StratumRecordTypes.letsEncryptCertKey("a");
+        assertTrue(rows(s).evict("a"));
+        assertEquals(1, s.rowCount(), "eviction is not deletion");
+        assertEquals(ProtoException.NOT_FOUND, code(() -> s.get(TYPE, key, "/tenants/other001", "")));
+        RecordStore.Stored cold = s.get(TYPE, key, NS, "");
+        assertEquals(initial, cold.revision);
+        assertEquals(cert("a", 1), cold.row);
+        assertEquals(cold.row, rows(s).get("a"), "a point read fills the cache");
+        assertTrue(rows(s).evict("a"));
+        assertEquals(ProtoException.ALREADY_EXISTS, code(() -> write(s, insert(cert("a", 2)))));
+        rows(s).evict("a");
+        long replaced = write(s, replace(cert("a", 2), initial));
+        assertTrue(rows(s).evict("a"));
+        assertEquals(ProtoException.ABORTED, code(() -> write(s, replace(cert("a", 3), initial))));
+        assertEquals(1, s.rowCount());
+        assertEquals(replaced, s.get(TYPE, key, NS, "").revision);
+        assertEquals(cert("a", 2), s.get(TYPE, key, NS, "").row);
+        assertTrue(rows(s).evict("a"));
+        write(s, delete("a"));
+        assertEquals(0, s.rowCount());
+        rows(s).set("a", cert("a", 1));
+        assertEquals(ProtoException.NOT_FOUND, code(() -> s.get(TYPE, key, NS, "")));
+        assertNull(rows(s).get("a"), "a stale cache row cannot outlive its durable deletion");
+        s.shutdown();
+        members.get(0).shutdown();
+
+        RecordStore next = started(new LocalRedoLog(volume));
+        assertEquals(ProtoException.NOT_FOUND, code(() -> next.get(TYPE, key, NS, "")));
+    }
+
+    @Test
+    void failedIndexPublicationRequiresReplay(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        RecordStore s = started(new LocalRedoLog(volume));
+        var blocker = java.nio.file.Files.createFile(volume.resolve("index"));
+        var key = StratumRecordTypes.letsEncryptCertKey("a");
+        assertEquals(ProtoException.UNAVAILABLE, code(() -> s.apply(ops(insert(cert("a", 1)), insert(cert("b", 2))))));
+        assertFalse(s.readable());
+        assertNull(rows(s).get("a"));
+        assertEquals(ProtoException.UNAVAILABLE, code(() -> s.get(TYPE, key, NS, "")));
+        java.nio.file.Files.delete(blocker);
+        s.catchUp();
+        assertEquals(2, s.nextSeq(), "the forced two-row Apply was recovered once");
+        assertEquals(2, s.rowCount());
+        assertTrue(rows(s).evict("a"));
+        assertEquals(cert("a", 1), s.get(TYPE, key, NS, "").row);
+        assertEquals(ProtoException.ALREADY_EXISTS, code(() -> write(s, insert(cert("a", 1)))));
+    }
+
+    @Test
+    void staleCacheCannotSupersedeAnIndexedRevision(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        RecordStore s = started(new LocalRedoLog(volume));
+        long first = write(s, insert(cert("a", 1)));
+        long current = write(s, replace(cert("a", 2), first));
+        var key = StratumRecordTypes.letsEncryptCertKey("a");
+        rows(s).set("a", cert("a", 1));
+        assertEquals(cert("a", 2), s.get(TYPE, key, NS, "").row);
+        assertEquals(current, s.get(TYPE, key, NS, "").revision);
+    }
+
+    @Test
+    void failedRebuildAfterSuccessfulReadsLocksOutStaleCache(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        RecordStore s = started(new LocalRedoLog(volume));
+        write(s, insert(cert("a", 1)));
+        var key = StratumRecordTypes.letsEncryptCertKey("a");
+        assertEquals(cert("a", 1), s.get(TYPE, key, NS, "").row);
+        // Refusing REMOTE disarms the local writer, so the next catch-up must rebuild.
+        var remote = ops(put(cert("b", 2))).toBuilder()
+                .setDurability(Query.RecordDurability.RECORD_DURABILITY_REMOTE).build();
+        assertEquals(ProtoException.FAILED_PRECONDITION, code(() -> s.apply(remote)));
+        java.nio.file.Files.writeString(volume.resolve(LocalRedoLog.JOURNAL), "broken\n",
+                java.nio.file.StandardOpenOption.APPEND);
+        assertEquals(ProtoException.UNAVAILABLE, code(s::catchUp));
+        assertFalse(s.readable());
+        assertEquals(ProtoException.UNAVAILABLE, code(() -> s.get(TYPE, key, NS, "")));
+        assertEquals(ProtoException.UNAVAILABLE, code(() -> write(s, insert(cert("a", 2)))));
     }
 
     static LetsEncryptCert cert(String id, long expiresAt) {
