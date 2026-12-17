@@ -103,18 +103,17 @@ public final class RecordMapImplGenerator {
         w.println(" * Record-store query-plane implementation (" + iface + "). One RPC family per");
         w.println(" * record type; create<T>Query registers the caller's filter under a query_id");
         w.println(" * (handle) and every other op operates on that handle. Writes, Get and");
-        w.println(" * Watch<T>Changes go to the RecordStore. Backed by the typed StratumStores.");
+        w.println(" * Watch<T>Changes and all scans go to the RecordStore.");
         w.println(" *");
-        w.println(" * The stores are resolved per call via suppliers: StratumHandler rebuilds");
-        w.println(" * them on a config change, so a captured reference would go stale. The");
+        w.println(" * The store is resolved per call via a supplier: StratumHandler rebuilds");
+        w.println(" * it on a config change, so a captured reference would go stale. The");
         w.println(" * handle registry lives in this instance (obtained once via");
         w.println(" * get" + iface + "GrpcImpl and registered for the service lifetime).");
         w.println(" */");
         w.println("public final class " + CLASS_NAME + " implements " + iface + "." + iface + "Handler {");
         w.println();
-        w.println("    private final Supplier<StratumStores> storesSupplier;");
         w.println("    // The store behind the maps: the write path, Get, the change feed and the");
-        w.println("    // replay gate. Supplied for the same reason the stores are.");
+        w.println("    // replay gate. Resolve the current instance per call.");
         w.println("    private final Supplier<RecordStore> storeSupplier;");
         w.println("    // query_id -> the registered query: the opening caller's filter PLUS the");
         w.println("    // namespace the handle is pinned to. The registry is a map EVERY stratum");
@@ -129,12 +128,10 @@ public final class RecordMapImplGenerator {
         w.println();
         w.println("    public " + CLASS_NAME + "(Supplier<StratumStores> storesSupplier,");
         w.println("            Supplier<RecordStore> storeSupplier, Supplier<Map<String, Handle>> registry) {");
-        w.println("        this.storesSupplier = storesSupplier;");
         w.println("        this.storeSupplier = storeSupplier;");
         w.println("        this.registry = registry;");
         w.println("    }");
         w.println();
-        w.println("    private StratumStores stores() { return storesSupplier.get(); }");
         w.println("    private RecordStore store() {");
         w.println("        RecordStore s = storeSupplier.get();");
         w.println("        if (s == null) {");
@@ -288,7 +285,6 @@ public final class RecordMapImplGenerator {
         for (RecordDiscovery.RecordDecl e : records) {
             String t = e.typeName;      // e.g. LetsEncryptCert
             String fqn = fqn(e);          // typed FQN
-            String acc = field(e);        // stores accessor, e.g. letsencryptLetsEncryptCert
             String keyGetter = "get" + pascal(e.recordKey);
             // Every (spec.record) carries a (spec.store_namespace) field — tacplus
             // refuses to generate one that does not. Without it there is no tenant to
@@ -333,28 +329,17 @@ public final class RecordMapImplGenerator {
             String matchExpr = hasFilter ? (matchFn + "(f, h.includeDeleted, ev)") : "true";
             String matchCast = hasFilter ? (matchFn + "(f, (" + fqn + ") m)") : "true";
 
-            // ONE leg. Every record type is served from its Hazelcast map alone:
-            // the 2026-09-20 record lifecycle decision replaced the HOT/WARM split
-            // and its store-epoch residency boundary with a single per-type idle
-            // clock, which Hazelcast runs itself as per-entry max-idle (see
-            // StratumMapConfig). There is no boundary left for a query to cut on —
-            // a row is in the map or it is not — so the scan is unconditional and
-            // no second leg has to be deduplicated against it.
-            // The tenant boundary, applied to the memory leg's every row: a handle
-            // opened by a /tenants/<t> caller sees that tenant's rows and nothing else,
-            // and a /system handle keeps the fleet-wide read this plane has always
-            // served. It is FIRST so a pinned scan rejects a foreign row before it
-            // evaluates the caller's own predicate on it.
+            // The store chooses the source. The generated predicate always checks
+            // namespace first, then the requested filter and deletion policy.
             // A record with no namespace is the instance's tenant's, every row.
-            String memoryCond = (nsGetter == null ? "true" : "inNamespace(h, ev." + nsGetter + "())")
+            String condition = (nsGetter == null ? "true" : "inNamespace(h, ev." + nsGetter + "())")
                     + (hasFilter ? " && " + matchExpr
                             : deletedGetter.isEmpty()
                                     ? ""
                                     : " && (h.includeDeleted || !ev." + deletedGetter + "())");
-            String memoryCountLeg =
-                    "            for (" + fqn + " ev : stores()." + acc + "().values()) if (" + memoryCond + ") n++;";
-            String memoryMatchLeg =
-                    "            for (" + fqn + " ev : stores()." + acc + "().values()) if (" + memoryCond + ") matches.add(ev);";
+            String scan = "store().scan(\"" + e.fullName() + "\", " + fqn + ".class, ev -> " + condition;
+            String countScan = "        long n = " + scan + ", ignored -> {});";
+            String matchScan = "        " + scan + ", matches::add);";
 
             // match<T>: true when a record satisfies the typed filter. Getter-based,
             // no Hazelcast attribute coupling. Only for filterable record types.
@@ -441,12 +426,7 @@ public final class RecordMapImplGenerator {
             w.println("    public " + msgs + ".RecordCount " + lower("Get" + t + "Count")
                     + "(Caller caller, " + msgs + ".QueryHandle req) throws ProtoException {");
             w.println(bindFilter);
-            w.println("        long n = 0;");
-            w.println("        try {");
-            w.println(memoryCountLeg);
-            w.println("        } catch (Exception ex) {");
-            w.println("            throw new ProtoException(ProtoException.INTERNAL, ex.getMessage());");
-            w.println("        }");
+            w.println(countScan);
             w.println("        return " + msgs + ".RecordCount.newBuilder().setCount(n).build();");
             w.println("    }");
 
@@ -457,11 +437,7 @@ public final class RecordMapImplGenerator {
                     + "(Caller caller, " + msgs + ".Sample" + t + "Request req) throws ProtoException {");
             w.println(bindFilter);
             w.println("        java.util.List<" + fqn + "> matches = new ArrayList<>();");
-            w.println("        try {");
-            w.println(memoryMatchLeg);
-            w.println("        } catch (Exception ex) {");
-            w.println("            throw new ProtoException(ProtoException.INTERNAL, ex.getMessage());");
-            w.println("        }");
+            w.println(matchScan);
             w.println("        java.util.Collections.shuffle(matches, new java.util.Random(req.getSeed()));");
             w.println("        int lim = req.getN() > 0 ? Math.min(req.getN(), matches.size()) : matches.size();");
             w.println("        return " + msgs + ".Sample" + t + "Response.newBuilder()");
@@ -475,11 +451,7 @@ public final class RecordMapImplGenerator {
                     + "(Caller caller, " + msgs + ".Pull" + t + "Request req, CollectionRuntime.PageParams page) throws ProtoException {");
             w.println(bindFilter);
             w.println("        java.util.List<" + fqn + "> matches = new ArrayList<>();");
-            w.println("        try {");
-            w.println(memoryMatchLeg);
-            w.println("        } catch (Exception ex) {");
-            w.println("            throw new ProtoException(ProtoException.INTERNAL, ex.getMessage());");
-            w.println("        }");
+            w.println(matchScan);
             // The page key is a string; an integer key (TenantSliceRecord's
             // slice_field) is zero-padded so its pages keep numeric order.
             String pageKey = e.stringKey() ? "ev." + keyGetter + "()" : "StratumHandler.i64Key(ev." + keyGetter + "())";
@@ -501,11 +473,7 @@ public final class RecordMapImplGenerator {
                 w.println("        " + filterTy + " f = req.getFilter();");
             }
             w.println("        java.util.List<" + fqn + "> matches = new ArrayList<>();");
-            w.println("        try {");
-            w.println(memoryMatchLeg);
-            w.println("        } catch (Exception ex) {");
-            w.println("            throw new ProtoException(ProtoException.INTERNAL, ex.getMessage());");
-            w.println("        }");
+            w.println(matchScan);
             w.println("        matches.sort(java.util.Comparator.comparing(ev -> String.valueOf(ev." + keyGetter + "())));");
             w.println("        int limit = req.getLimit() <= 0 ? 100 : Math.min(req.getLimit(), 1000);");
             w.println("        int n = Math.min(limit, matches.size());");
@@ -535,18 +503,16 @@ public final class RecordMapImplGenerator {
                 w.println("    public " + msgs + ".QueryStats " + lower("Update" + t + "Query")
                         + "(Caller caller, " + msgs + ".Refine" + t + "Request req) throws ProtoException {");
                 w.println(gate);
-                w.println("        Handle h = requireQuery(caller, \"" + fqn + "\", req.getQueryId());");
+                w.println("        Handle prior = requireQuery(caller, \"" + fqn + "\", req.getQueryId());");
                 w.println("        " + filterTy + " f = req.getFilter();");
                 w.println("        // The namespace is the OPENING caller's and is carried over untouched:");
                 w.println("        // a refine replaces the predicate, never the boundary.");
                 w.println("        // include_deleted is replaced outright, like the filter it rides with:");
                 w.println("        // a refine restates the whole predicate.");
-                w.println("        queries().put(req.getQueryId(), new Handle(h.type, h.namespace, f.toByteArray(), req.getIncludeDeleted()));");
-                w.println("        long n = 0;");
-                w.println("        try {");
-                w.println(memoryCountLeg);
-                w.println("        } catch (Exception ex) {");
-                w.println("            throw new ProtoException(ProtoException.INTERNAL, ex.getMessage());");
+                w.println("        Handle h = new Handle(prior.type, prior.namespace, f.toByteArray(), req.getIncludeDeleted());");
+                w.println(countScan);
+                w.println("        if (queries().replace(req.getQueryId(), h) == null) {");
+                w.println("            throw new ProtoException(ProtoException.NOT_FOUND, \"query closed during refinement\");");
                 w.println("        }");
                 w.println("        return " + msgs + ".QueryStats.newBuilder().setQueryId(req.getQueryId()).setSize(n).build();");
                 w.println("    }");
@@ -563,11 +529,7 @@ public final class RecordMapImplGenerator {
                         + "(Caller caller, " + msgs + ".QueryHandle req) throws ProtoException {");
                 w.println(bindFilter);
                 w.println("        java.util.List<" + fqn + "> matches = new ArrayList<>();");
-                w.println("        try {");
-                w.println(memoryMatchLeg);
-                w.println("        } catch (Exception ex) {");
-                w.println("            throw new ProtoException(ProtoException.INTERNAL, ex.getMessage());");
-                w.println("        }");
+                w.println(matchScan);
                 w.println("        return new " + COLLECTION_RUNTIME + ".WatchSource<>(");
                 w.println("                \"recordmap." + lower(t) + "\", matches.iterator(), 0L,");
                 w.println("                () -> java.util.Collections.<" + msgs + "." + t + "WatchChange>emptyIterator());");
@@ -579,12 +541,7 @@ public final class RecordMapImplGenerator {
                 w.println("    public void " + lower("Subscribe" + t + "Count")
                         + "(Caller caller, " + msgs + ".QueryHandle req, StreamObserver<" + msgs + ".RecordCount> responseObserver) throws ProtoException {");
                 w.println(bindFilter);
-                w.println("        long n = 0;");
-                w.println("        try {");
-                w.println(memoryCountLeg);
-                w.println("        } catch (Exception ex) {");
-                w.println("            throw new ProtoException(ProtoException.INTERNAL, ex.getMessage());");
-                w.println("        }");
+                w.println(countScan);
                 w.println("        responseObserver.onNext(" + msgs + ".RecordCount.newBuilder().setCount(n).build());");
                 w.println("        responseObserver.onCompleted();");
                 w.println("    }");
@@ -705,13 +662,8 @@ public final class RecordMapImplGenerator {
             // or on a member that joined after the write, this member's feed has
             // delivered none of them and its last revision is 0, which a
             // publisher refuses.
-            w.println("        long revision = store.feed().lastRevision(\"" + e.fullName() + "\");");
-            w.println("        java.util.List<" + fqn + "> snapshot = new ArrayList<>(stores()."
-                    + RecordStoreGenerator.field(e) + "().values());");
-            w.println("        for (" + fqn + " ev : snapshot) {");
-            w.println("            revision = Math.max(revision, store.revision(\"" + e.fullName() + "\", " + keyFn
-                    + "(ev." + keyGetter + "())));");
-            w.println("        }");
+            w.println("        java.util.List<" + fqn + "> snapshot = new ArrayList<>();");
+            w.println("        long revision = store.scanSnapshot(\"" + e.fullName() + "\", " + fqn + ".class, snapshot);");
             w.println("        return new " + COLLECTION_RUNTIME + ".WatchSource<>(");
             w.println("                \"recordchanges." + e.fullName() + "\", snapshot.iterator(), revision,");
             w.println("                () -> changes(store.feed().watch(\"" + e.fullName() + "\", null), c -> {");
@@ -720,11 +672,8 @@ public final class RecordMapImplGenerator {
             w.println("        String ns = req." + nsGetter + "();");
             w.println("        long revision = store.feed().lastRevision(\"" + e.fullName() + "\");");
             w.println("        java.util.List<" + fqn + "> snapshot = new ArrayList<>();");
-            w.println("        for (" + fqn + " ev : stores()." + RecordStoreGenerator.field(e) + "().values()) {");
-            w.println("            if (ns.isEmpty() || ns.equals(ev." + nsGetter + "())) {");
-            w.println("                snapshot.add(ev);");
-            w.println("            }");
-            w.println("        }");
+            w.println("        store.scan(\"" + e.fullName() + "\", " + fqn + ".class,");
+            w.println("                ev -> ns.isEmpty() || ns.equals(ev." + nsGetter + "()), snapshot::add);");
             w.println("        return new " + COLLECTION_RUNTIME + ".WatchSource<>(");
             w.println("                \"recordchanges." + e.fullName() + "/\" + ns, snapshot.iterator(), revision,");
             w.println("                () -> changes(store.feed().watch(\"" + e.fullName() + "\", ns.isEmpty() ? null : ns), c -> {");
@@ -794,10 +743,6 @@ public final class RecordMapImplGenerator {
 
     private static String fqn(RecordDiscovery.RecordDecl e) {
         return e.javaPackage + "." + e.outerClassName + "." + e.typeName;
-    }
-
-    private static String field(RecordDiscovery.RecordDecl e) {
-        return e.protoPackage + e.typeName;
     }
 
     /** Lowercase the first character (RPC name -> Java method name). */

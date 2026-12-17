@@ -232,11 +232,11 @@ class RecordSoftDeleteTest {
         assertFalse(src.contains("private static boolean matchDemoEvent("),
                 "a filterless type has no filter to match:\n" + src);
         assertTrue(src.contains(
-                "if (inNamespace(h, ev.getNamespace()) && (h.includeDeleted || !ev.getIsDeleted())) n++;"),
+                "ev -> inNamespace(h, ev.getNamespace()) && (h.includeDeleted || !ev.getIsDeleted()), ignored -> {});"),
                 src);
         assertTrue(src.contains(
-                "if (inNamespace(h, ev.getNamespace()) && (h.includeDeleted || !ev.getIsDeleted()))"
-                        + " matches.add(ev);"),
+                "ev -> inNamespace(h, ev.getNamespace()) && (h.includeDeleted || !ev.getIsDeleted()),"
+                        + " matches::add);"),
                 src);
     }
 
@@ -253,7 +253,7 @@ class RecordSoftDeleteTest {
                 "String qid = openHandle(\"" + "marked.Marked" + "\", ns, req.getFilter().toByteArray(), req.getIncludeDeleted());")
                 || src.contains("ns, req.getFilter().toByteArray(), req.getIncludeDeleted());"), src);
         assertTrue(src.contains(
-                "queries().put(req.getQueryId(), new Handle(h.type, h.namespace, f.toByteArray(), req.getIncludeDeleted()));"), src);
+                "Handle h = new Handle(prior.type, prior.namespace, f.toByteArray(), req.getIncludeDeleted());"), src);
     }
 
     /**

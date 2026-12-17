@@ -8,6 +8,7 @@ import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
@@ -16,6 +17,7 @@ import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.SearcherManager;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.store.FSDirectory;
@@ -108,11 +110,53 @@ final class LocalRecordIndex implements AutoCloseable {
                     return null;
                 }
                 Document doc = reader.storedFields().document(found.scoreDocs[0].doc);
-                BytesRef data = doc.getBinaryValue("_proto");
-                return new RecordStore.Stored(type.parse(ByteString.copyFrom(data.bytes, data.offset, data.length)),
-                        doc.getField("_revision").numericValue().longValue());
+                return decode(type, doc);
             } finally {
                 rows.searchers.release(reader);
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static RecordStore.Stored decode(RecordType type, Document doc) throws IOException {
+        BytesRef data = doc.getBinaryValue("_proto");
+        return new RecordStore.Stored(type.parse(ByteString.copyFrom(data.bytes, data.offset, data.length)),
+                doc.getField("_revision").numericValue().longValue());
+    }
+
+    // The caller holds the replay gate. Pin one published reader, then let
+    // concurrent Apply operations refresh its successor while this scan runs.
+    long scan(RecordType type, Predicate<RecordStore.Stored> visit) {
+        try {
+            SearcherManager manager;
+            IndexSearcher reader;
+            synchronized (this) {
+                Rows rows = indexes.get(type.fullName());
+                if (rows == null) {
+                    return 0;
+                }
+                manager = rows.searchers;
+                reader = manager.acquire();
+            }
+            try {
+                long count = 0;
+                for (var leaf : reader.getIndexReader().leaves()) {
+                    var segment = leaf.reader();
+                    var live = segment.getLiveDocs();
+                    var stored = segment.storedFields();
+                    for (int i = 0; i < segment.maxDoc(); i++) {
+                        if (live != null && !live.get(i)) {
+                            continue;
+                        }
+                        if (visit.test(decode(type, stored.document(i)))) {
+                            count++;
+                        }
+                    }
+                }
+                return count;
+            } finally {
+                manager.release(reader);
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
