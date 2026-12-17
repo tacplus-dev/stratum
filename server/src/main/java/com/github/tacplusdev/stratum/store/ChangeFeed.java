@@ -81,6 +81,8 @@ public final class ChangeFeed {
     private final Map<String, Deque<Change>> history = new HashMap<>();
     private final Map<String, Long> lastRevision = new HashMap<>();
     private final List<Subscription> subscriptions = new CopyOnWriteArrayList<>();
+    /** Advanced by every {@link #endAll}. Guarded by this. */
+    private long generation;
 
     /** Delivers an applied operation to this member's watchers. */
     public void deliver(Committed op) {
@@ -126,6 +128,29 @@ public final class ChangeFeed {
     }
 
     /**
+     * How many times every watch was ended. A watch reads it before its
+     * snapshot and subscribes with {@link #watch(String, String, long)}.
+     */
+    public synchronized long generation() {
+        return generation;
+    }
+
+    /**
+     * {@link #watch(String, String)} for a snapshot read after
+     * {@link #generation()} returned {@code generation}. If every watch was
+     * ended since, the snapshot may hold what that dropped, so this watch is
+     * ended too.
+     */
+    public synchronized Iterator<Change> watch(String type, String namespace, long generation) {
+        if (generation != this.generation) {
+            Subscription s = new Subscription(type, namespace);
+            s.end("the change feed was reset after this watch's snapshot; watch again");
+            return s;
+        }
+        return watch(type, namespace);
+    }
+
+    /**
      * Ends every watch. Called when this member may have missed a committed
      * operation, so no watcher waits on a stream with a hole in it: each one
      * re-watches, from its last revision or from a snapshot.
@@ -134,6 +159,7 @@ public final class ChangeFeed {
         List<Subscription> ended;
         synchronized (this) {
             ended = new ArrayList<>(subscriptions);
+            generation++;
             history.clear();
         }
         for (Subscription s : ended) {

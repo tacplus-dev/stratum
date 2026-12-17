@@ -21,6 +21,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
 import org.slf4j.Logger;
@@ -148,6 +149,7 @@ public final class RecordStore {
     private long nextRevision;
     /** The revision floor appended to the log; no revision above it is handed out before it is acked. */
     private long revisionFloor;
+    private long recoveredThrough;
     private long nextTicket;
     private long turn;
     private volatile boolean inSync;
@@ -245,6 +247,28 @@ public final class RecordStore {
     public <T extends Message> long scan(String name, Class<T> rowClass,
             Predicate<T> matches, Consumer<T> collect) throws ProtoException {
         return scan(name, rowClass, matches, collect, null);
+    }
+
+    /**
+     * Local replay restores rows and the durable revision floor, but not a
+     * contiguous change history. A cursor below that floor could miss deletes.
+     * Keep the check and snapshot in the same replay generation.
+     */
+    public long watchRevision(long fromRevision, LongSupplier snapshot) {
+        if (localIndex == null) {
+            return snapshot.getAsLong();
+        }
+        gate.readLock().lock();
+        try {
+            requireReadable();
+            if (fromRevision > 0 && fromRevision < recoveredThrough) {
+                throw new ProtoException(ProtoException.OUT_OF_RANGE,
+                        "watch predates local replay; request a fresh snapshot from revision zero");
+            }
+            return Math.max(recoveredThrough, snapshot.getAsLong());
+        } finally {
+            gate.readLock().unlock();
+        }
     }
 
     /** Capture a namespace-free Watch snapshot with its revision from the same pinned reader. */
@@ -433,12 +457,21 @@ public final class RecordStore {
             // handed out before is at most, however much was compacted or not logged.
             nextRevision = Math.max(r.maxRevision, lastRevision) + 1;
             revisionFloor = nextRevision - 1;
+            // Warm replay may retain unlogged rows. Only a cold start,
+            // which loses those rows, takes the marker above the reserved
+            // range. Keep that marker on retries before the next write.
+            if (localIndex != null && revisionFloor > 0 && (fresh || recoveredThrough > revisionFloor)) {
+                nextRevision++;
+            }
             nextTicket = 0;
             turn = 0;
         }
         meta.set(APPLIED_SEQ, r.lastSeq);
-        meta.set(LAST_REVISION, nextRevision - 1);
+        // Keep the derived snapshot marker out of the durable high-water
+        // calculation. Replaying the same journal must yield the same marker.
+        meta.set(LAST_REVISION, revisionFloor);
         meta.set(REPLAYED, 1L);
+        recoveredThrough = nextRevision - 1;
         readable = true;
         inSync = true;
         log.info("replayed the tenant from the redo service in {} ms: log at seq {}, {} operation(s) applied"
@@ -538,6 +571,7 @@ public final class RecordStore {
         }
 
         private void apply(RedoReplayEntry e, boolean publish) {
+            boolean reset = false;
             List<ChangeFeed.Change> out = new ArrayList<>();
             for (RedoChange c : e.getChangesList()) {
                 maxRevision = Math.max(maxRevision, c.getRevision());
@@ -553,6 +587,10 @@ public final class RecordStore {
                     if (old != null) {
                         out.add(new ChangeFeed.Change(t.fullName(), id.mapKey(), ChangeFeed.Kind.DELETE,
                                 t.namespaceOf(old), old.toByteArray(), c.getRevision()));
+                    } else if (localIndex != null) {
+                        // An evicted row's delete has neither namespace nor previous
+                        // bytes. Reset the watch instead of publishing a partial batch.
+                        reset = true;
                     }
                 } else {
                     Message row;
@@ -570,8 +608,8 @@ public final class RecordStore {
                 }
             }
             appliedOps++;
-            if (publish && !out.isEmpty()) {
-                changes.publish(new ChangeFeed.Committed(out));
+            if (publish && (reset || !out.isEmpty())) {
+                changes.publish(new ChangeFeed.Committed(reset ? List.of() : out, reset));
             }
         }
     }

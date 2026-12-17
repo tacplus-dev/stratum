@@ -646,7 +646,10 @@ public final class RecordMapImplGenerator {
         // BEFORE the scan, so a change the scan misses is one the feed delivers
         // after it; one it catches may be delivered too, and applying it again
         // is a no-op. The feed subscription is made by the watch runtime's drain,
-        // once per scope, and replays the feed's recent history first.
+        // once per scope, and replays the feed's recent history first. The scope
+        // carries the feed's generation, read before the snapshot: a snapshot
+        // older than the feed's last end never shares a newer drain, and its own
+        // drain's subscription ends at once.
         w.println();
         w.println("    @Override");
         w.println("    public " + COLLECTION_RUNTIME + ".WatchSource<" + fqn + ", " + msgs + "." + t + "WatchChange> "
@@ -662,21 +665,27 @@ public final class RecordMapImplGenerator {
             // or on a member that joined after the write, this member's feed has
             // delivered none of them and its last revision is 0, which a
             // publisher refuses.
+            w.println("        long generation = store.feed().generation();");
             w.println("        java.util.List<" + fqn + "> snapshot = new ArrayList<>();");
-            w.println("        long revision = store.scanSnapshot(\"" + e.fullName() + "\", " + fqn + ".class, snapshot);");
+            w.println("        long revision = store.watchRevision(req.getFromRevision(),");
+            w.println("                () -> store.scanSnapshot(\"" + e.fullName() + "\", " + fqn + ".class, snapshot));");
             w.println("        return new " + COLLECTION_RUNTIME + ".WatchSource<>(");
-            w.println("                \"recordchanges." + e.fullName() + "\", snapshot.iterator(), revision,");
-            w.println("                () -> changes(store.feed().watch(\"" + e.fullName() + "\", null), c -> {");
+            w.println("                \"recordchanges." + e.fullName() + "@\" + generation, snapshot.iterator(), revision,");
+            w.println("                () -> changes(store.feed().watch(\"" + e.fullName() + "\", null, generation), c -> {");
         } else {
             w.println("        // \"\" is a fleet-wide (/system) caller's: every namespace.");
             w.println("        String ns = req." + nsGetter + "();");
-            w.println("        long revision = store.feed().lastRevision(\"" + e.fullName() + "\");");
+            w.println("        long generation = store.feed().generation();");
             w.println("        java.util.List<" + fqn + "> snapshot = new ArrayList<>();");
-            w.println("        store.scan(\"" + e.fullName() + "\", " + fqn + ".class,");
-            w.println("                ev -> ns.isEmpty() || ns.equals(ev." + nsGetter + "()), snapshot::add);");
+            w.println("        long revision = store.watchRevision(req.getFromRevision(), () -> {");
+            w.println("            long cursor = store.feed().lastRevision(\"" + e.fullName() + "\");");
+            w.println("            store.scan(\"" + e.fullName() + "\", " + fqn + ".class,");
+            w.println("                    ev -> ns.isEmpty() || ns.equals(ev." + nsGetter + "()), snapshot::add);");
+            w.println("            return cursor;");
+            w.println("        });");
             w.println("        return new " + COLLECTION_RUNTIME + ".WatchSource<>(");
-            w.println("                \"recordchanges." + e.fullName() + "/\" + ns, snapshot.iterator(), revision,");
-            w.println("                () -> changes(store.feed().watch(\"" + e.fullName() + "\", ns.isEmpty() ? null : ns), c -> {");
+            w.println("                \"recordchanges." + e.fullName() + "@\" + generation + \"/\" + ns, snapshot.iterator(), revision,");
+            w.println("                () -> changes(store.feed().watch(\"" + e.fullName() + "\", ns.isEmpty() ? null : ns, generation), c -> {");
         }
         w.println("                    try {");
         w.println("                        return " + msgs + "." + t + "WatchChange.newBuilder()");
