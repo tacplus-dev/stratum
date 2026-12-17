@@ -73,6 +73,10 @@ message Config {
   // (UNAVAILABLE) and not applied. Default: 10000. Min: 100.
   int32 write_ack_timeout_ms = 9 [(spec.default_int) = 10000, (spec.assert_ge) = 100];
 
+  // Reserved for the single-member local journal. Leave unset until the
+  // serving Stratum supports selecting this backend at startup.
+  LocalJournal local_journal = 11;
+
   // Field 10, seed_members, moved to this tenant's StratumTenantConfig
   // (stratum#26): every tenant has its own members, and this Config is the
   // same for every tenant.
@@ -82,6 +86,14 @@ message Config {
   reserved 2, 4, 5, 6, 7, 8, 10;
   reserved "seed_members", "map_idle_ttl_seconds", "max_maps", "retention_days", "cleanup_interval_seconds",
       "active_session_idle_seconds", "warm_window_seconds";
+}
+
+// All three settings are required for an opt-in. The absolute directory
+// must already exist on the tenant's own persistent volume.
+message LocalJournal {
+  string disk_dir = 1;
+  int32 max_line_bytes = 2 [(spec.assert_ge) = 1];
+  int32 max_checkpoint_bytes = 3 [(spec.assert_ge) = 1];
 }
 
 // ============================================================================
