@@ -724,15 +724,16 @@ public final class RecordStore {
             stored.add(row);
             // Only the local sequencer stamps a transition. Neither a caller's
             // updated_at nor a retried flagged PUT can extend retention.
+            // Intended: on the remote redo path (localIndex == null) nothing is
+            // stamped, so nothing expires there; that path goes away with Redo.
+            // applyHere refuses an entry named twice, so `current` is this
+            // entry's row as it was before the whole Apply.
             if (localIndex != null && op.type.durability() != Durability.DURABILITY_MEMORY
                     && op.item != null && op.type.isDeleted(op.item)) {
                 if (current != null && op.type.isDeleted(row)) {
                     deletedAt[i] = current.deletedAtMs;
                 } else {
-                    if (transitionTime == 0) transitionTime = nowMs.getAsLong();
-                    if (transitionTime <= 0) {
-                        throw new ProtoException(ProtoException.UNAVAILABLE, "invalid store deletion clock");
-                    }
+                    if (transitionTime == 0) transitionTime = clock();
                     deletedAt[i] = transitionTime;
                 }
             }
@@ -1057,14 +1058,9 @@ public final class RecordStore {
                 throw new ProtoException(ProtoException.NOT_FOUND, id + " not found");
             }
             // A deletion past its type's grace reads as absent, before any purge.
-            if (t.hasDeletionGrace() && current.deletedAtMs > 0 && t.isDeleted(row)) {
-                long now = expiryTime();
-                if (now < current.deletedAtMs) {
-                    throw new ProtoException(ProtoException.UNAVAILABLE, "invalid store deletion clock");
-                }
-                if (t.pastGrace(current.deletedAtMs, now)) {
-                    throw new ProtoException(ProtoException.NOT_FOUND, id + " not found");
-                }
+            if (t.hasDeletionGrace() && current.deletedAtMs > 0 && t.isDeleted(row)
+                    && t.pastGrace(current.deletedAtMs, clock())) {
+                throw new ProtoException(ProtoException.NOT_FOUND, id + " not found");
             }
             return current;
         } finally {
@@ -1074,18 +1070,20 @@ public final class RecordStore {
         }
     }
 
-    private final AtomicLong observedClock = new AtomicLong();
+    /** The highest time {@link #clock} has answered. */
+    private final AtomicLong clockFloor = new AtomicLong();
 
-    // The store clock for expiry never runs backwards within one store lifetime:
-    // a reading below one already used would revive a row it hid.
-    private long expiryTime() {
-        return observedClock.updateAndGet(floor -> {
-            long now = nowMs.getAsLong();
-            if (now <= 0 || now < floor) {
-                throw new ProtoException(ProtoException.UNAVAILABLE, "invalid store deletion clock");
-            }
-            return now;
-        });
+    // The store's time for deletion stamps and expiry (D5): max(floor, now), and
+    // reading it raises the floor to that time. A clock stepped back cannot revive
+    // a hidden row or shorten a new stamp's grace, and a stamp taken during a
+    // forward jump holds the floor at least that high. The floor is in memory
+    // only, for this store's lifetime; the journal-backed floor is later #89 work.
+    private long clock() {
+        long now = nowMs.getAsLong();
+        if (now <= 0) {
+            throw new ProtoException(ProtoException.UNAVAILABLE, "invalid store deletion clock");
+        }
+        return clockFloor.accumulateAndGet(now, Math::max);
     }
 
     // -----------------------------------------------------------------------

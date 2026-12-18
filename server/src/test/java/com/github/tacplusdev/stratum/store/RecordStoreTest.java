@@ -370,6 +370,9 @@ class RecordStoreTest {
         members.get(0).shutdown();
 
         // The deadline comes from the journalled stamp, not from this store's lifetime.
+        // The step back from 1,000,000 to 1500 is accepted only because the floor is in
+        // memory: a clock between the stamp and the deadline after a restart would show
+        // the hidden row again. The journal-backed floor (later #89 work) closes that.
         now.set(1500);
         var next = clocked(types, volume, now);
         assertEquals(ProtoException.NOT_FOUND, code(() -> next.get(TYPE, key, NS, "")));
@@ -396,10 +399,62 @@ class RecordStoreTest {
         var graced = clocked(flaggedTypes(Duration.ofMillis(500)), volume, now);
         assertEquals(0, graced.get(TYPE, plain.keyOf(old), NS, "").deletedAtMs,
                 "an unstamped deletion is unknown, never expired");
+        assertEquals(ProtoException.NOT_FOUND, code(() -> graced.get(TYPE, plain.keyOf(cert("a", 1)), NS, "")),
+                "the stamp written without grace expires once grace is added");
     }
 
     @Test
-    void getRefusesAClockBehindTheStampOrAnEarlierReading(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+    void aClockSteppedBackUsesTheFloor(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume) throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var s = clocked(types, volume, now);
+        var a = type.keyOf(cert("a", 1));
+        var b = type.keyOf(cert("b", 1));
+        s.write(WriteOp.put(type, cert("a", 1), type.durability()), "");
+        now.set(1200);
+        assertEquals(1000, s.get(TYPE, a, NS, "").deletedAtMs);
+        now.set(1100);
+        assertEquals(1000, s.get(TYPE, a, NS, "").deletedAtMs, "a clock behind the floor still answers");
+        s.write(WriteOp.put(type, cert("b", 1), type.durability()), "");
+        assertEquals(1200, s.get(TYPE, b, NS, "").deletedAtMs, "the stamp is the floor, so grace is not shortened");
+        now.set(1499);
+        assertEquals(1000, s.get(TYPE, a, NS, "").deletedAtMs);
+        now.set(1500);
+        assertEquals(ProtoException.NOT_FOUND, code(() -> s.get(TYPE, a, NS, "")));
+        now.set(1400);
+        assertEquals(ProtoException.NOT_FOUND, code(() -> s.get(TYPE, a, NS, "")), "a hidden row stays hidden");
+        assertEquals(1200, s.get(TYPE, b, NS, "").deletedAtMs);
+        now.set(1700);
+        assertEquals(ProtoException.NOT_FOUND, code(() -> s.get(TYPE, b, NS, "")));
+    }
+
+    @Test
+    void aStampDuringAForwardJumpRaisesTheFloor(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var s = clocked(types, volume, now);
+        var a = type.keyOf(cert("a", 1));
+        var b = type.keyOf(cert("b", 1));
+        now.set(10_000);
+        s.write(WriteOp.put(type, cert("a", 1), type.durability()), "");
+        now.set(2000);
+        assertEquals(10_000, s.get(TYPE, a, NS, "").deletedAtMs, "the corrected clock still answers");
+        s.write(WriteOp.put(type, cert("b", 1), type.durability()), "");
+        assertEquals(10_000, s.get(TYPE, b, NS, "").deletedAtMs, "the jump's stamp raised the floor");
+        now.set(10_499);
+        assertEquals(10_000, s.get(TYPE, a, NS, "").deletedAtMs);
+        now.set(10_500);
+        assertEquals(ProtoException.NOT_FOUND, code(() -> s.get(TYPE, a, NS, "")));
+        assertEquals(ProtoException.NOT_FOUND, code(() -> s.get(TYPE, b, NS, "")));
+        now.set(2000);
+        assertEquals(ProtoException.NOT_FOUND, code(() -> s.get(TYPE, a, NS, "")), "a hidden row stays hidden");
+    }
+
+    @Test
+    void getRefusesOnlyAClockWithoutAReading(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
             throws Exception {
         var types = flaggedTypes(Duration.ofMillis(500));
         var type = types.byName(TYPE);
@@ -407,22 +462,57 @@ class RecordStoreTest {
         var s = clocked(types, volume, now);
         var key = type.keyOf(cert("a", 1));
         s.write(WriteOp.put(type, cert("a", 1), type.durability()), "");
-        now.set(1200);
-        assertEquals(1000, s.get(TYPE, key, NS, "").deletedAtMs);
-        now.set(1100);
-        assertEquals(ProtoException.UNAVAILABLE, code(() -> s.get(TYPE, key, NS, "")), "behind an earlier reading");
-        now.set(1200);
-        assertEquals(1000, s.get(TYPE, key, NS, "").deletedAtMs);
         s.shutdown();
         members.get(0).shutdown();
 
+        // The floor is in memory: after a restart, a clock behind the stamp is
+        // inside the grace (the journal-backed floor is later #89 work).
         now.set(900);
         var next = clocked(types, volume, now);
-        assertEquals(ProtoException.UNAVAILABLE, code(() -> next.get(TYPE, key, NS, "")), "behind the stamp");
+        assertEquals(1000, next.get(TYPE, key, NS, "").deletedAtMs, "behind the stamp is not past the grace");
+        now.set(0);
         assertEquals(ProtoException.NOT_FOUND, code(() -> next.get(TYPE, key, "/tenants/other0001", "")),
                 "another namespace learns nothing from the clock");
-        now.set(0);
         assertEquals(ProtoException.UNAVAILABLE, code(() -> next.get(TYPE, key, NS, "")), "no clock");
+        now.set(-1);
+        assertEquals(ProtoException.UNAVAILABLE, code(() -> next.get(TYPE, key, NS, "")), "a negative clock");
+    }
+
+    // The index is derived: every replay recreates it from the journal, so a
+    // document written before _deleted_at_ms existed is never decoded.
+    @Test
+    void anIndexDocumentWithoutTheStampIsNeverRead(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var a = cert("a", 1);
+        var ghost = cert("ghost", 1);
+        try (var dir = org.apache.lucene.store.FSDirectory.open(volume.resolve("index").resolve(TYPE));
+             var writer = new org.apache.lucene.index.IndexWriter(dir, new org.apache.lucene.index.IndexWriterConfig())) {
+            for (var row : List.of(a, ghost)) {
+                var doc = new org.apache.lucene.document.Document();
+                doc.add(new org.apache.lucene.document.StringField("_key", EntryId.mapKey(type.keyOf(row)),
+                        org.apache.lucene.document.Field.Store.YES));
+                doc.add(new org.apache.lucene.document.StoredField("_revision", 7L));
+                doc.add(new org.apache.lucene.document.StoredField("_proto", row.toByteArray()));
+                writer.addDocument(doc);
+            }
+            writer.commit();
+        }
+        try (var journal = new LocalRedoLog(volume)) {
+            journal.replay("", ignored -> {});
+            journal.append(RedoAppend.newBuilder().setSeq(1).setDurability(type.durability())
+                    .addChanges(putChange(a, 1).toBuilder().setDeletedAtMs(1000)).build()).join();
+        }
+        var now = new java.util.concurrent.atomic.AtomicLong(1200);
+        var s = clocked(types, volume, now);
+        var stored = s.get(TYPE, type.keyOf(a), NS, "");
+        assertEquals(1, stored.revision);
+        assertEquals(1000, stored.deletedAtMs);
+        assertEquals(ProtoException.NOT_FOUND, code(() -> s.get(TYPE, type.keyOf(ghost), NS, "")));
+        assertEquals(1, s.rowCount());
+        now.set(1500);
+        assertEquals(ProtoException.NOT_FOUND, code(() -> s.get(TYPE, type.keyOf(a), NS, "")));
     }
 
     @Test
