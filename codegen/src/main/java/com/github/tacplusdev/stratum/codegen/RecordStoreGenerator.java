@@ -118,7 +118,9 @@ public final class RecordStoreGenerator {
             w.println("    public static final RecordType " + constant(r) + " = new RecordType(");
             w.println("            \"" + r.fullName() + "\", Durability." + r.durability + ", " + fqn(r) + ".parser(),");
             w.println("            m -> " + keyOf(r, cast + ".get" + pascal(r.recordKey) + "()") + ",");
-            w.println("            m -> " + namespaceOf(r, cast) + ");");
+            String deleted = r.deletedFlagField.isEmpty() ? ""
+                    : ", m -> " + cast + ".get" + pascal(r.deletedFlagField) + "()";
+            w.println("            m -> " + namespaceOf(r, cast) + deleted + ");");
             w.println();
         }
         w.print("    private static final List<RecordType> ALL = List.of(");

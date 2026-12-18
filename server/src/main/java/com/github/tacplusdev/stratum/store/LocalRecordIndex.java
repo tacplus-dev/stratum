@@ -66,6 +66,7 @@ final class LocalRecordIndex implements AutoCloseable {
                     Document doc = new Document();
                     doc.add(new StringField("_key", key, Field.Store.YES));
                     doc.add(new StoredField("_revision", change.getRevision()));
+                    doc.add(new StoredField("_deleted_at_ms", change.getDeletedAtMs()));
                     doc.add(new StoredField("_proto", change.getValue().toByteArray()));
                     rows.writer.updateDocument(id, doc);
                 }
@@ -122,7 +123,8 @@ final class LocalRecordIndex implements AutoCloseable {
     private static RecordStore.Stored decode(RecordType type, Document doc) throws IOException {
         BytesRef data = doc.getBinaryValue("_proto");
         return new RecordStore.Stored(type.parse(ByteString.copyFrom(data.bytes, data.offset, data.length)),
-                doc.getField("_revision").numericValue().longValue());
+                doc.getField("_revision").numericValue().longValue(),
+                doc.getField("_deleted_at_ms").numericValue().longValue());
     }
 
     // The caller holds the replay gate. Pin one published reader, then let
