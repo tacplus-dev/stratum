@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.github.tacplusdev.stratum.store;
 
+import java.time.Duration;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -25,9 +27,34 @@ public final class RecordType {
     private final Parser<? extends Message> parser;
     private final Function<Message, RedoKey> keyOf;
     private final Function<Message, String> namespaceOf;
+    private final Predicate<Message> deleted;
+    private final Long deletionGraceMs;
 
     public RecordType(String fullName, Durability durability, Parser<? extends Message> parser,
                       Function<Message, RedoKey> keyOf, Function<Message, String> namespaceOf) {
+        this(fullName, durability, parser, keyOf, namespaceOf, row -> false);
+    }
+
+    public RecordType(String fullName, Durability durability, Parser<? extends Message> parser,
+                      Function<Message, RedoKey> keyOf, Function<Message, String> namespaceOf,
+                      Predicate<Message> deleted) {
+        this(fullName, durability, parser, keyOf, namespaceOf, deleted, null);
+    }
+
+    // Only an explicitly supplied retention interval enables expiry. Only Get honours
+    // it so far (not List, Watch, conditional writes or undelete), so the generated
+    // types must not pass one yet.
+    RecordType(String fullName, Durability durability, Parser<? extends Message> parser,
+               Function<Message, RedoKey> keyOf, Function<Message, String> namespaceOf,
+               Predicate<Message> deleted, Duration deletionGrace) {
+        this.deletionGraceMs = deletionGrace == null ? null : deletionGrace.toMillis();
+        if (deletionGraceMs != null && deletionGraceMs <= 0) {
+            throw new IllegalArgumentException("deletion grace must be positive");
+        }
+        if (deletionGraceMs != null && durability == Durability.DURABILITY_MEMORY) {
+            throw new IllegalArgumentException("deletion grace requires durable rows");
+        }
+        this.deleted = deleted;
         this.fullName = fullName;
         this.durability = durability == Durability.DURABILITY_UNSPECIFIED ? Durability.DURABILITY_LOCAL : durability;
         this.parser = parser;
@@ -44,6 +71,15 @@ public final class RecordType {
     public RedoKey keyOf(Message row) { return keyOf.apply(row); }
 
     public String namespaceOf(Message row) { return namespaceOf.apply(row); }
+
+    boolean isDeleted(Message row) { return deleted.test(row); }
+
+    boolean hasDeletionGrace() { return deletionGraceMs != null; }
+
+    boolean pastGrace(long deletedAtMs, long nowMs) {
+        return deletionGraceMs != null && deletedAtMs > 0 && nowMs >= deletedAtMs
+                && nowMs - deletedAtMs >= deletionGraceMs;
+    }
 
     public Message parse(ByteString bytes) throws InvalidProtocolBufferException {
         return parser.parseFrom(bytes);

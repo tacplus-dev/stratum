@@ -134,6 +134,7 @@ public final class RecordStore {
     private volatile long ackTimeoutMs;
     private final EntryLocks locks;
     private final Consumer<String> onSequencerWork;
+    private final LongSupplier nowMs;
     private final ChangeFeed feed = new ChangeFeed();
     private final IMap<String, Long> revisions;
     private final IMap<String, Long> meta;
@@ -166,6 +167,12 @@ public final class RecordStore {
     /** {@code onSequencerWork} is handed the trace_id of each read and write this member runs as the sequencer. */
     RecordStore(HazelcastInstance hz, RecordTypes types, RedoLog redo, Duration ackTimeout, EntryLocks locks,
                 Consumer<String> onSequencerWork) {
+        this(hz, types, redo, ackTimeout, locks, onSequencerWork, System::currentTimeMillis);
+    }
+
+    RecordStore(HazelcastInstance hz, RecordTypes types, RedoLog redo, Duration ackTimeout, EntryLocks locks,
+                Consumer<String> onSequencerWork, LongSupplier nowMs) {
+        this.nowMs = nowMs;
         this.hz = hz;
         this.types = types;
         this.redo = redo;
@@ -706,6 +713,8 @@ public final class RecordStore {
     private Query.RecordApplyResponse commit(List<WriteOp> ops, Durability owed, String traceId)
             throws ProtoException {
         List<Message> stored = new ArrayList<>(ops.size());
+        long[] deletedAt = new long[ops.size()];
+        long transitionTime = 0;
         for (int i = 0; i < ops.size(); i++) {
             WriteOp op = ops.get(i);
             Stored current = readRow(op.type, op.entry, op.expectedRevision != null);
@@ -713,6 +722,20 @@ public final class RecordStore {
             check(op, row, i, ops.size());
             checkUnchanged(op, current, i, ops.size());
             stored.add(row);
+            // Only the local sequencer stamps a transition. Neither a caller's
+            // updated_at nor a retried flagged PUT can extend retention.
+            if (localIndex != null && op.type.durability() != Durability.DURABILITY_MEMORY
+                    && op.item != null && op.type.isDeleted(op.item)) {
+                if (current != null && op.type.isDeleted(row)) {
+                    deletedAt[i] = current.deletedAtMs;
+                } else {
+                    if (transitionTime == 0) transitionTime = nowMs.getAsLong();
+                    if (transitionTime <= 0) {
+                        throw new ProtoException(ProtoException.UNAVAILABLE, "invalid store deletion clock");
+                    }
+                    deletedAt[i] = transitionTime;
+                }
+            }
         }
 
         boolean logged = owed != Durability.DURABILITY_MEMORY;
@@ -737,7 +760,7 @@ public final class RecordStore {
                 if (op.kind == WriteOp.Kind.DELETE) {
                     c.setOp(RedoOp.REDO_OP_DELETE);
                 } else {
-                    c.setOp(RedoOp.REDO_OP_PUT).setValue(op.item.toByteString());
+                    c.setOp(RedoOp.REDO_OP_PUT).setValue(op.item.toByteString()).setDeletedAtMs(deletedAt[i]);
                 }
                 redoChanges.add(c.build());
             }
@@ -862,7 +885,7 @@ public final class RecordStore {
                 return null;
             }
             Long revision = needRevision ? revisions.get(revisionKey(id)) : null;
-            return new Stored(cached, revision == null ? 0L : revision);
+            return new Stored(cached, revision == null ? 0L : revision, 0);
         }
         Stored durable = indexedRow(type, key);
         String revisionKey = revisionKey(id);
@@ -984,7 +1007,10 @@ public final class RecordStore {
         public final Message row;
         public final long revision;
 
-        Stored(Message row, long revision) {
+        final long deletedAtMs;
+
+        Stored(Message row, long revision, long deletedAtMs) {
+            this.deletedAtMs = deletedAtMs;
             this.row = row;
             this.revision = revision;
         }
@@ -1005,7 +1031,7 @@ public final class RecordStore {
             try {
                 RedoChange c = RedoChange.parseFrom(reply);
                 RecordType t = types.byName(type);
-                return new Stored(t.parse(c.getValue()), c.getRevision());
+                return new Stored(t.parse(c.getValue()), c.getRevision(), c.getDeletedAtMs());
             } catch (InvalidProtocolBufferException e) {
                 throw new ProtoException(ProtoException.INTERNAL, "sequencer reply: " + e.getMessage(), e);
             }
@@ -1030,12 +1056,36 @@ public final class RecordStore {
             if (row == null || (namespace != null && !namespace.isEmpty() && !namespace.equals(t.namespaceOf(row)))) {
                 throw new ProtoException(ProtoException.NOT_FOUND, id + " not found");
             }
+            // A deletion past its type's grace reads as absent, before any purge.
+            if (t.hasDeletionGrace() && current.deletedAtMs > 0 && t.isDeleted(row)) {
+                long now = expiryTime();
+                if (now < current.deletedAtMs) {
+                    throw new ProtoException(ProtoException.UNAVAILABLE, "invalid store deletion clock");
+                }
+                if (t.pastGrace(current.deletedAtMs, now)) {
+                    throw new ProtoException(ProtoException.NOT_FOUND, id + " not found");
+                }
+            }
             return current;
         } finally {
             if (localIndex != null) {
                 gate.readLock().unlock();
             }
         }
+    }
+
+    private final AtomicLong observedClock = new AtomicLong();
+
+    // The store clock for expiry never runs backwards within one store lifetime:
+    // a reading below one already used would revive a row it hid.
+    private long expiryTime() {
+        return observedClock.updateAndGet(floor -> {
+            long now = nowMs.getAsLong();
+            if (now <= 0 || now < floor) {
+                throw new ProtoException(ProtoException.UNAVAILABLE, "invalid store deletion clock");
+            }
+            return now;
+        });
     }
 
     // -----------------------------------------------------------------------
@@ -1137,7 +1187,7 @@ public final class RecordStore {
                 RedoChange c = RedoChange.parseFrom(payload);
                 Stored s = store.getHere(c.getRecordType(), c.getKey(), namespace, traceId);
                 return new Reply(RedoChange.newBuilder().setValue(s.row.toByteString())
-                        .setRevision(s.revision).build().toByteArray(), 0, null);
+                        .setRevision(s.revision).setDeletedAtMs(s.deletedAtMs).build().toByteArray(), 0, null);
             } catch (ProtoException e) {
                 return new Reply(null, e.getCode(), e.getMessage());
             } catch (InvalidProtocolBufferException e) {

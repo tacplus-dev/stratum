@@ -241,6 +241,191 @@ class RecordStoreTest {
     }
 
     @Test
+    @Timeout(30)
+    void priorDeletionWithoutStampRemainsUnknownUntilRestored(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var types = new StratumRecordTypes();
+        var base = types.byName(TYPE);
+        var flagged = new RecordType(TYPE, base.durability(), LetsEncryptCert.parser(),
+                base::keyOf, base::namespaceOf, row -> ((LetsEncryptCert) row).getExpiresAt() > 0);
+        var old = cert("old", 987654);
+        var key = flagged.keyOf(old);
+        try (var journal = new LocalRedoLog(volume)) {
+            journal.replay("", ignored -> {});
+            journal.append(RedoAppend.newBuilder().setSeq(1).setDurability(flagged.durability())
+                    .addChanges(putChange(old, 1)).build()).join();
+        }
+        var now = new java.util.concurrent.atomic.AtomicLong(4000);
+        var log = new LocalRedoLog(volume);
+        var s = new RecordStore(member(), types, log, Duration.ofSeconds(5), new EntryLocks(), t -> {}, now::get);
+        stores.add(s);
+        s.catchUp();
+        assertEquals(0, s.get(TYPE, key, NS, "").deletedAtMs);
+        var edit = WriteOp.put(flagged, cert("old", 1), flagged.durability());
+        s.write(edit, "");
+        assertEquals(0, s.get(TYPE, key, NS, "").deletedAtMs, "an edit must not invent the first deletion time");
+        s.write(WriteOp.put(flagged, cert("old", 0), flagged.durability()), "");
+        now.set(5000);
+        s.write(edit, "");
+        assertEquals(5000, s.get(TYPE, key, NS, "").deletedAtMs);
+    }
+
+    @Test
+    @Timeout(30)
+    void deletionTimeSurvivesRetryEvictionAndRestart(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        // The standalone fixture has no flagged type. Model a flag on its test value.
+        var types = new StratumRecordTypes();
+        var base = types.byName(TYPE);
+        var flagged = new RecordType(TYPE, base.durability(), LetsEncryptCert.parser(),
+                base::keyOf, base::namespaceOf, row -> ((LetsEncryptCert) row).getExpiresAt() > 0);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var log = new LocalRedoLog(volume);
+        var s = new RecordStore(member(), types, log, Duration.ofSeconds(5), new EntryLocks(), t -> {}, now::get);
+        stores.add(s);
+        s.catchUp();
+        var marked = cert("a", 999999);
+        var key = flagged.keyOf(marked);
+        var put = WriteOp.put(flagged, marked, flagged.durability());
+        now.set(0);
+        assertEquals(ProtoException.UNAVAILABLE, code(() -> s.write(put, "")));
+        assertEquals(1, s.nextSeq(), "invalid clock must not allocate a log sequence");
+        now.set(1000);
+        // The journal accepts the first flagged write but publishing the index
+        // fails. A retry must recover that first transition before stamping.
+        var blocker = java.nio.file.Files.createFile(volume.resolve("index"));
+        assertEquals(ProtoException.UNAVAILABLE, code(() -> s.write(put, "")));
+        java.nio.file.Files.delete(blocker);
+        now.set(2000);
+        s.write(put, "");
+        assertEquals(1000, s.get(TYPE, key, NS, "").deletedAtMs);
+        assertTrue(rows(s).evict("a"));
+        s.write(put, "");
+        s.write(WriteOp.put(flagged, cert("a", 1), flagged.durability()), "");
+        assertEquals(1000, s.get(TYPE, key, NS, "").deletedAtMs);
+        s.shutdown();
+        members.get(0).shutdown();
+
+        var reopened = new LocalRedoLog(volume);
+        var next = new RecordStore(member(), types, reopened, Duration.ofSeconds(5), new EntryLocks(), t -> {}, now::get);
+        stores.add(next);
+        next.catchUp();
+        assertEquals(1000, next.get(TYPE, key, NS, "").deletedAtMs);
+        next.write(put, "");
+        assertEquals(1000, next.get(TYPE, key, NS, "").deletedAtMs);
+        next.write(WriteOp.put(flagged, cert("a", 0), flagged.durability()), "");
+        assertEquals(0, next.get(TYPE, key, NS, "").deletedAtMs);
+        now.set(3000);
+        next.write(put, "");
+        assertEquals(3000, next.get(TYPE, key, NS, "").deletedAtMs);
+    }
+
+
+    // Synthetic only: the standalone model has no soft-delete field, so the flag is
+    // modelled on expires_at. A null grace leaves expiry off, as generated types do.
+    private static RecordTypes flaggedTypes(Duration grace) {
+        var base = new StratumRecordTypes().byName(TYPE);
+        var type = new RecordType(TYPE, base.durability(), LetsEncryptCert.parser(),
+                base::keyOf, base::namespaceOf, row -> ((LetsEncryptCert) row).getExpiresAt() > 0, grace);
+        return new RecordTypes() {
+            public List<RecordType> all() { return List.of(type); }
+            public RecordType byName(String name) { return TYPE.equals(name) ? type : null; }
+            public WriteOp decode(Query.RecordOp op) {
+                WriteOp decoded = new StratumRecordTypes().decode(op);
+                assertEquals(WriteOp.Kind.PUT, decoded.kind);
+                return WriteOp.put(type, decoded.item, decoded.durability);
+            }
+        };
+    }
+
+    private RecordStore clocked(RecordTypes types, java.nio.file.Path volume, java.util.concurrent.atomic.AtomicLong now)
+            throws Exception {
+        var s = new RecordStore(member(), types, new LocalRedoLog(volume), Duration.ofSeconds(5), new EntryLocks(),
+                t -> {}, now::get);
+        stores.add(s);
+        s.catchUp();
+        return s;
+    }
+
+    @Test
+    void getHidesADeletionPastItsGrace(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume) throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var s = clocked(types, volume, now);
+        var key = type.keyOf(cert("a", 1));
+        s.write(WriteOp.put(type, cert("a", 1), type.durability()), "");
+        s.write(WriteOp.put(type, cert("live", 0), type.durability()), "");
+        now.set(1499);
+        assertEquals(1000, s.get(TYPE, key, NS, "").deletedAtMs);
+        assertEquals(1000, s.get(TYPE, key, "", "").deletedAtMs);
+        now.set(1500);
+        assertEquals(ProtoException.NOT_FOUND, code(() -> s.get(TYPE, key, NS, "")));
+        assertEquals(ProtoException.NOT_FOUND, code(() -> s.get(TYPE, key, "", "")), "fleet-wide reads too");
+        assertTrue(rows(s).evict("a"));
+        assertEquals(ProtoException.NOT_FOUND, code(() -> s.get(TYPE, key, NS, "")), "a cold read too");
+        now.set(1_000_000);
+        assertEquals(0, s.get(TYPE, type.keyOf(cert("live", 0)), NS, "").deletedAtMs, "an unflagged row never expires");
+        s.shutdown();
+        members.get(0).shutdown();
+
+        // The deadline comes from the journalled stamp, not from this store's lifetime.
+        now.set(1500);
+        var next = clocked(types, volume, now);
+        assertEquals(ProtoException.NOT_FOUND, code(() -> next.get(TYPE, key, NS, "")));
+    }
+
+    @Test
+    void getKeepsADeletionWithoutGraceOrStamp(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var plain = flaggedTypes(null).byName(TYPE);
+        var old = cert("old", 1);
+        try (var journal = new LocalRedoLog(volume)) {
+            journal.replay("", ignored -> {});
+            journal.append(RedoAppend.newBuilder().setSeq(1).setDurability(plain.durability())
+                    .addChanges(putChange(old, 1)).build()).join();
+        }
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var s = clocked(flaggedTypes(null), volume, now);
+        s.write(WriteOp.put(plain, cert("a", 1), plain.durability()), "");
+        now.set(1_000_000);
+        assertEquals(1000, s.get(TYPE, plain.keyOf(cert("a", 1)), NS, "").deletedAtMs, "no grace, no expiry");
+        s.shutdown();
+        members.get(0).shutdown();
+
+        var graced = clocked(flaggedTypes(Duration.ofMillis(500)), volume, now);
+        assertEquals(0, graced.get(TYPE, plain.keyOf(old), NS, "").deletedAtMs,
+                "an unstamped deletion is unknown, never expired");
+    }
+
+    @Test
+    void getRefusesAClockBehindTheStampOrAnEarlierReading(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var s = clocked(types, volume, now);
+        var key = type.keyOf(cert("a", 1));
+        s.write(WriteOp.put(type, cert("a", 1), type.durability()), "");
+        now.set(1200);
+        assertEquals(1000, s.get(TYPE, key, NS, "").deletedAtMs);
+        now.set(1100);
+        assertEquals(ProtoException.UNAVAILABLE, code(() -> s.get(TYPE, key, NS, "")), "behind an earlier reading");
+        now.set(1200);
+        assertEquals(1000, s.get(TYPE, key, NS, "").deletedAtMs);
+        s.shutdown();
+        members.get(0).shutdown();
+
+        now.set(900);
+        var next = clocked(types, volume, now);
+        assertEquals(ProtoException.UNAVAILABLE, code(() -> next.get(TYPE, key, NS, "")), "behind the stamp");
+        assertEquals(ProtoException.NOT_FOUND, code(() -> next.get(TYPE, key, "/tenants/other0001", "")),
+                "another namespace learns nothing from the clock");
+        now.set(0);
+        assertEquals(ProtoException.UNAVAILABLE, code(() -> next.get(TYPE, key, NS, "")), "no clock");
+    }
+
+    @Test
     void localRemoteRefusalDoesNotSequence(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume) throws Exception {
         RecordStore s = started(new LocalRedoLog(volume));
         long first = write(s, insert(cert("a", 1)));

@@ -128,6 +128,16 @@ class RecordSoftDeleteTest {
     // ----- (a) detection -----
 
     @Test
+    void storeReadsOnlyAnAnnotatedDeletionFlag(@TempDir Path dir) throws IOException {
+        for (var body : List.of(MARKED_BODY, UNMARKED_BODY)) {
+            Path root = Files.createTempDirectory(dir, "type");
+            RecordStoreGenerator.generate(root, List.of(discover(root, body)));
+            var types = Files.readString(root.resolve(HOST_PKG).resolve("StratumRecordTypes.java"));
+            assertEquals(body.equals(MARKED_BODY), types.contains(".getIsDeleted());"));
+        }
+    }
+
+    @Test
     void aMarkedBoolFieldIsDiscovered(@TempDir Path dir) throws IOException {
         assertEquals("is_deleted", discover(dir, MARKED_BODY).deletedFlagField);
     }
