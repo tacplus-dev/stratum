@@ -108,9 +108,10 @@ class TenantSliceRecordTest {
         // Subscribed in the feed generation its snapshot was read in, and shared only within it.
         assertTrue(src.contains("long generation = store.feed().generation();"), src);
         assertTrue(src.contains("\"recordchanges.configpush.TenantSliceRecord@\" + generation, snapshot.iterator(), revision,"), src);
-        assertTrue(src.contains("store.feed().watch(\"configpush.TenantSliceRecord\", null, generation)"), src);
+        assertTrue(src.contains("store.feed().watch(\"configpush.TenantSliceRecord\", null, generation, req.getFromRevision())"), src);
         // Its snapshot is at no revision below an entry's own, replayed or not.
-        assertTrue(src.contains("long revision = store.watchRevision(req.getFromRevision(),"), src);
+        assertTrue(src.contains("long revision = store.watchRevision(\"configpush.TenantSliceRecord\", "
+                + "req.getFromRevision(),"), src);
         assertTrue(src.contains("() -> store.scanSnapshot(\"configpush.TenantSliceRecord\", "
                 + "com.example.model.types.sys.configpush.Configpush.TenantSliceRecord.class, snapshot));"), src);
         assertFalse(src.contains("store.revision("), src);

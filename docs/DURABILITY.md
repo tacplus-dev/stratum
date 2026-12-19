@@ -187,6 +187,113 @@ in either half can be stale while the split lasts.
   (above), and when the store shuts down. The member's history is cleared at the same time.
 - A watch is held to the caller's namespace; a fleet-wide (`/system`) caller sees every namespace.
 
+## Soft-deletion expiry (built, not enabled)
+
+stratum#89, decision D5 (a hidden row never comes back). Only the local journal stamps deletions, and no
+generated record type passes a grace yet, so nothing expires in a deployment today.
+
+- **The stamp.** The first flagged write of a row records the store's time in `RedoChange.deleted_at_ms`.
+  A row's deadline is that stamp plus its type's grace. A row with no stamp (written before stamping
+  existed) never expires.
+- **The store's time** is `max(floor, now)`, with a forward jump of `now` bounded (below), and reading it
+  raises the floor. The journal holds the floor as a `stratum/clock-floor` entry. It rides on every local
+  append when the time has advanced, and before any answer that hides a row it is appended alone unless the
+  journal already holds a floor at or past that row's deadline, so after a restart the store's time starts
+  at least where every hiding decision was taken. A clock stepped back, or a restart with the wall clock
+  behind a deadline, shows nothing again. Compaction cannot lose the entry today: only the local journal
+  carries it, and the local journal neither compacts nor retires segments (the remote redo, which compacts,
+  never receives it). A replay reads it from snapshot entries as well as the tail, so a compaction added
+  later keeps it as long as it keeps the entry's latest PUT whole, with the `deleted_at_ms` that carries the
+  floor; that compaction must add a test for it. A new
+  journal has no floor, so its first reading is believed: a volume created while the clock is far ahead
+  keeps its store time there until real time reaches it (deletions expire late meanwhile), and the only
+  remedy is editing the journal. A journal written before this change has no floor entry either (no
+  deployment stamps yet, so none needs one).
+- **Forward jumps are bounded** by two settings. Between two readings the store's time advances by the
+  monotonic time between them plus a slack, which a jump spends. Real time refills the slack at
+  `store_clock_catch_up_percent` (default 5 %) of the monotonic time, up to `store_clock_max_forward_ms`
+  (default one hour), and a start has none, so restarts add nothing.
+  - A wildly future clock moves the store's time at most the bound past where it was at once (past real time,
+    unless a new journal believed a future first reading). While it lasts,
+    the store's time runs at most 5 % faster than real time: a jump that lasts W moves it at most the bound
+    plus 5 % of W ahead, and expires rows that much early. Once the clock is corrected, real time overtakes
+    the floor.
+  - A restarted store starts at the journal's floor. The floor is journalled only with a write, or with a
+    read, page, watch end or history cut that hides a row, so the store starts behind the wall clock by a lag G, the time since that
+    last entry (not only the downtime). With a catch-up rate p (5 %) its time then runs at (1 + p) times
+    real time until it meets the wall clock, G / p after the restart (20 G at 5 %). Meanwhile every expiry is
+    late: a deadline at the restart is reached G / (1 + p) after it, and the lateness falls to zero for
+    deadlines G / p after it. A deletion stamped meanwhile has its grace run up to p short. A store idle
+    for a month and then restarted is a month behind and expires late for about 20 months. This assumes a
+    reading at least every bound / p (20 hours at the defaults); between sparser readings it gains at most
+    the bound. A store that only serves reads and watches journals a floor only when it hides a row, so each
+    restart takes it back to the same floor F: restarted more often than every (D - F) / (1 + p), a row with
+    deadline D never expires (late, never early).
+  - Without an outside reference, downtime and a jump look the same, so the rate trades one against the
+    other: a higher rate catches up sooner and lets a lasting jump run further ahead. 5 % keeps a lasting
+    jump to about an hour per day of it, and makes up a lag of L in 20 L. The bound
+    must stay well below the shortest grace, which is days for soft deletion; one hour lets a store absorb
+    an ordinary clock correction at once. The monotonic clock does not count a suspended host, so a jump
+    after a suspend is caught up the same way.
+- **Reads.** Get, List, Count, Sample, the direct row read and every Watch snapshot leave out a row past its
+  deadline. One page is one pinned index reader at one store time. A later page pins a new reader at a later
+  time, so a row that expires between pages is left out of the later pages, while a row already returned is
+  not taken back, and the total can shrink. A query handle keeps only its filter and namespace, never rows.
+  A page applies its filter first and decides expiry only for rows the filter admits, so a row outside the
+  query never refuses or delays it. A page that hides a row waits for the journal's floor unless the floor
+  is already acked past the deadline (then it waits for nothing), so the first page after a row expires
+  pays one append and fsync.
+  `RecordStore.revision()` and a cached map entry still hold an expired row; nothing in production reads
+  them to answer a client.
+- **Writes.** Every local write reads the store's time when it takes its ticket (so a wall clock reading of
+  zero or less refuses every local write), and decides each op's expiry before that op's own condition, so
+  no other answer describes a hidden row. On an expired row a PUT or an InsertIfAbsent is refused
+  (FAILED_PRECONDITION: the key is taken until it is purged), and ReplaceIfPresent, ReplaceIfUnchanged and
+  Delete answer NOT_FOUND, like Get. A caller from another namespace gets the answer it would get were the
+  row live (PERMISSION_DENIED, ALREADY_EXISTS or NOT_FOUND), which says nothing about the deletion. One
+  refused op refuses the whole Apply. So there is no undelete after the deadline, even before any purge.
+  When a page hides a row, every write that took its ticket before the page's floor was acked has been
+  applied, and every later one reads a time at or past the deadline and is refused. If an earlier one
+  changed that row (an undelete decided before the deadline), the page is refused UNAVAILABLE and retried.
+  A Get needs no such recheck: it holds the entry's lock from its read to its answer, and a write holds that
+  lock from before it takes its ticket until it is applied, so a Get never reads a row that an earlier
+  ticketed write is about to change (it waits for that write, then reads its result), and its floor wait
+  waits only on earlier turns that cannot hold that lock: writes to other entries, and pages' and other
+  Gets' empty turns.
+- **Watch.** A committed change whose row is a soft deletion carries its deadline. The feed never hands it
+  on at or after the deadline: a subscription that reaches it then ends ("watch again"), and the feed's
+  history is cut after it. Both hide the row, so, like a Get or a page, both first wait for the journal's
+  floor at the deadline (unless it is already acked at or past it), and a restart with the wall clock
+  behind the deadline does not show the row to the watcher's relist. A cut takes only changes whose
+  deadline that floor holds; one that expires meanwhile stays, and the subscription ends when it reaches
+  it. When the floor cannot be appended or waited for (this member is not the sequencer or is out of
+  sync, the drain was interrupted while it waited, the caller holds the store's gate, or the store is
+  shutting down), the watch ends with a message that says nothing about expiry. The wait is outside the
+  feed's lock, so no delivery waits on the journal; a drain that needs a floor waits for it, and those
+  appends queue on the store's one `stratum-feed-hold` thread, never on the drain: the watch runtime
+  interrupts a drain when its last watcher leaves, and an interrupt during the local journal's write or
+  force would close its channel. A resume across any change that can expire, expired yet or not, is
+  refused OUT_OF_RANGE and relists, since the row may expire before the watch runtime hands the change
+  on; a change that can expire and has left the history (an overflow, a reset, a cut) counts too. That
+  check runs before the feed subscription exists, so the subscription checks the resume cursor again and
+  ends with OUT_OF_RANGE if the history has since dropped changes after it. The generated runtime shares
+  one subscription per scope, so only the cursor of the watch that creates it is checked there; a watch
+  that joins an existing scope relies on the runtime's own relist when its cursor is older than the
+  oldest change it buffers. A live watch normally takes a change as it is committed, so the feed's check
+  mostly catches changes taken late, as after a replay. A replayed delete of a soft-deleted row, whose
+  stamp the maps do not hold, resets every watch.
+  These relists are conservative and per type (a soft deletion in one namespace relists every namespace's
+  resumes). When the feed ends a subscription, the generated runtime closes that scope's stream: every
+  client on that scope sees a clean end of stream, not the reason, and must watch again on its own. A watcher that received a soft deletion before its
+  deadline gets no event when it expires: it holds the flagged row until purge's delete, and the row does
+  not carry its stamp, so the client cannot work out the deadline itself.
+- **Not yet:**
+  - The generated watch runtime (`CollectionRuntime.Ring`) buffers changes and hands them to lagging and
+    resuming watchers without checking them again. A change already in that buffer when its row expires can
+    still be delivered. Closing that needs a tacplus change in every language: a validity check right before
+    each delivery, and a relist signal: tacplus-dev/tacplus#1303.
+  - Purge (below). Expiry is enabled only together with purge and the runtime check above.
+
 ## Tenant deletion
 
 Decision: `decisions/tenant-deletion-2026-10-27.md`. Deleting a tenant deletes all its data. Its
@@ -199,7 +306,11 @@ that outlives its pods.
 - **Soft-deleted rows are not purged.** A row with `(spec.deleted_flag)` set stays in memory, and in the
   redo's snapshot, until someone deletes it. The daily checkpoint used to purge such rows after
   `deleted_max_age`; it was removed with the rest of the disk path and nothing replaces it yet. Queries
-  still exclude flagged rows unless `include_deleted` is set.
+  still exclude flagged rows unless `include_deleted` is set. Expiry hides such a row once its grace has
+  passed (above), but a purge still has to remove it: a sweep on the sequencer that issues a delete through
+  the write path, conditional on the row's revision and flag still being the expired ones. It has to be an
+  internal op, since a client's Delete of an expired row answers NOT_FOUND, and its watch delete must not
+  carry the row's bytes.
 - **Revisions are store-assigned**, one int64 counter across all record types, not the redo seq. A MEMORY
   write takes a revision but no seq, and one operation takes one seq but a revision per op. The revision
   is kept in the log (`RedoChange.revision`) so a replay restores it exactly; the counter's high-water

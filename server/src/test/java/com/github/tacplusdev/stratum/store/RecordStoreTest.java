@@ -121,20 +121,20 @@ class RecordStoreTest {
         members.get(0).shutdown();
 
         var recovered = started(new LocalRedoLog(volume));
-        assertEquals(ProtoException.OUT_OF_RANGE, code(() -> recovered.watchRevision(reserved, () -> 0)));
-        long fresh = recovered.watchRevision(0, () -> 0);
+        assertEquals(ProtoException.OUT_OF_RANGE, code(() -> recovered.watchRevision(TYPE, reserved, () -> 0)));
+        long fresh = recovered.watchRevision(TYPE, 0, () -> 0);
         assertTrue(fresh > reserved);
-        assertEquals(fresh, recovered.watchRevision(fresh, () -> 0));
+        assertEquals(fresh, recovered.watchRevision(TYPE, fresh, () -> 0));
 
         // Replay the same durable content after a failed append. A warm
         // catch-up must not issue a cursor a cold restart could then reuse.
         failAppendAndReplay(recovered, volume);
-        long warm = recovered.watchRevision(0, () -> 0);
+        long warm = recovered.watchRevision(TYPE, 0, () -> 0);
         recovered.shutdown();
         members.get(1).shutdown();
 
         var cold = started(new LocalRedoLog(volume));
-        assertEquals(warm, cold.watchRevision(warm, () -> 0));
+        assertEquals(warm, cold.watchRevision(TYPE, warm, () -> 0));
         assertTrue(write(cold, put(cert("a", 2))) > warm);
         assertEquals(fresh, warm);
     }
@@ -145,7 +145,7 @@ class RecordStoreTest {
         var first = started(new LocalRedoLog(volume));
         long revision = write(first, insert(cert("a", 1)));
         failAppendAndReplay(first, volume);
-        long warm = first.watchRevision(0, () -> 0);
+        long warm = first.watchRevision(TYPE, 0, () -> 0);
         assertTrue(warm >= revision);
         first.shutdown();
         members.get(0).shutdown();
@@ -153,8 +153,8 @@ class RecordStoreTest {
         // Warm snapshots can include unlogged rows. After losing the maps,
         // even an unchanged journal cannot prove that snapshot still holds.
         var cold = started(new LocalRedoLog(volume));
-        assertEquals(ProtoException.OUT_OF_RANGE, code(() -> cold.watchRevision(warm, () -> 0)));
-        assertTrue(cold.watchRevision(0, () -> 0) > warm);
+        assertEquals(ProtoException.OUT_OF_RANGE, code(() -> cold.watchRevision(TYPE, warm, () -> 0)));
+        assertTrue(cold.watchRevision(TYPE, 0, () -> 0) > warm);
     }
 
     @Test
@@ -257,7 +257,8 @@ class RecordStoreTest {
         }
         var now = new java.util.concurrent.atomic.AtomicLong(4000);
         var log = new LocalRedoLog(volume);
-        var s = new RecordStore(member(), types, log, Duration.ofSeconds(5), new EntryLocks(), t -> {}, now::get);
+        var s = new RecordStore(member(), types, log, Duration.ofSeconds(5), new EntryLocks(), t -> {}, now::get,
+                now::get, RecordStore.DEFAULT_CLOCK_MAX_FORWARD, RecordStore.DEFAULT_CLOCK_CATCH_UP_PERCENT);
         stores.add(s);
         s.catchUp();
         assertEquals(0, s.get(TYPE, key, NS, "").deletedAtMs);
@@ -281,7 +282,8 @@ class RecordStoreTest {
                 base::keyOf, base::namespaceOf, row -> ((LetsEncryptCert) row).getExpiresAt() > 0);
         var now = new java.util.concurrent.atomic.AtomicLong(1000);
         var log = new LocalRedoLog(volume);
-        var s = new RecordStore(member(), types, log, Duration.ofSeconds(5), new EntryLocks(), t -> {}, now::get);
+        var s = new RecordStore(member(), types, log, Duration.ofSeconds(5), new EntryLocks(), t -> {}, now::get,
+                now::get, RecordStore.DEFAULT_CLOCK_MAX_FORWARD, RecordStore.DEFAULT_CLOCK_CATCH_UP_PERCENT);
         stores.add(s);
         s.catchUp();
         var marked = cert("a", 999999);
@@ -307,7 +309,8 @@ class RecordStoreTest {
         members.get(0).shutdown();
 
         var reopened = new LocalRedoLog(volume);
-        var next = new RecordStore(member(), types, reopened, Duration.ofSeconds(5), new EntryLocks(), t -> {}, now::get);
+        var next = new RecordStore(member(), types, reopened, Duration.ofSeconds(5), new EntryLocks(), t -> {}, now::get,
+                now::get, RecordStore.DEFAULT_CLOCK_MAX_FORWARD, RecordStore.DEFAULT_CLOCK_CATCH_UP_PERCENT);
         stores.add(next);
         next.catchUp();
         assertEquals(1000, next.get(TYPE, key, NS, "").deletedAtMs);
@@ -338,13 +341,51 @@ class RecordStoreTest {
         };
     }
 
+    @Test
+    void aDeadlinePastTheLongRangeSaturates() {
+        var type = flaggedTypes(Duration.ofMillis(Long.MAX_VALUE - 10)).byName(TYPE);
+        assertEquals(Long.MAX_VALUE, type.deletionDeadline(cert("a", 1), 10), "exactly Long.MAX_VALUE");
+        assertEquals(Long.MAX_VALUE, type.deletionDeadline(cert("a", 1), 1000), "past it: saturated, not negative");
+        assertEquals(0, type.deletionDeadline(cert("a", 0), 1000), "not flagged: never expires");
+        assertEquals(1500, flaggedTypes(Duration.ofMillis(500)).byName(TYPE).deletionDeadline(cert("a", 1), 1000));
+    }
+
+    /** A replayed store whose wall clock the test controls; its monotonic clock follows it. */
     private RecordStore clocked(RecordTypes types, java.nio.file.Path volume, java.util.concurrent.atomic.AtomicLong now)
             throws Exception {
-        var s = new RecordStore(member(), types, new LocalRedoLog(volume), Duration.ofSeconds(5), new EntryLocks(),
-                t -> {}, now::get);
+        return clocked(types, new LocalRedoLog(volume), now, now);
+    }
+
+    private RecordStore clocked(RecordTypes types, LocalRedoLog log, java.util.concurrent.atomic.AtomicLong now,
+                                java.util.concurrent.atomic.AtomicLong mono) throws Exception {
+        return clocked(types, log, now::get, mono, RecordStore.DEFAULT_CLOCK_MAX_FORWARD,
+                RecordStore.DEFAULT_CLOCK_CATCH_UP_PERCENT);
+    }
+
+    /** A replayed store whose wall clock, monotonic clock, forward bound and catch-up rate the test controls. */
+    private RecordStore clocked(RecordTypes types, LocalRedoLog log, java.util.function.LongSupplier now,
+                                java.util.concurrent.atomic.AtomicLong mono, Duration maxForward, int catchUpPercent)
+            throws Exception {
+        var s = new RecordStore(member(), types, log, Duration.ofSeconds(5), new EntryLocks(),
+                t -> {}, now, mono::get, maxForward, catchUpPercent);
         stores.add(s);
         s.catchUp();
         return s;
+    }
+
+    private static java.util.Set<LetsEncryptCert> scanAll(RecordStore s) {
+        java.util.Set<LetsEncryptCert> seen = new java.util.HashSet<>();
+        s.scan(TYPE, LetsEncryptCert.class, row -> true, seen::add);
+        return seen;
+    }
+
+    private static long put(RecordStore s, RecordType type, LetsEncryptCert row) {
+        return s.write(WriteOp.put(type, row, type.durability()), "").getRevision();
+    }
+
+    private void restart() {
+        stores.get(stores.size() - 1).shutdown();
+        members.get(members.size() - 1).shutdown();
     }
 
     @Test
@@ -370,9 +411,6 @@ class RecordStoreTest {
         members.get(0).shutdown();
 
         // The deadline comes from the journalled stamp, not from this store's lifetime.
-        // The step back from 1,000,000 to 1500 is accepted only because the floor is in
-        // memory: a clock between the stamp and the deadline after a restart would show
-        // the hidden row again. The journal-backed floor (later #89 work) closes that.
         now.set(1500);
         var next = clocked(types, volume, now);
         assertEquals(ProtoException.NOT_FOUND, code(() -> next.get(TYPE, key, NS, "")));
@@ -399,6 +437,8 @@ class RecordStoreTest {
         var graced = clocked(flaggedTypes(Duration.ofMillis(500)), volume, now);
         assertEquals(0, graced.get(TYPE, plain.keyOf(old), NS, "").deletedAtMs,
                 "an unstamped deletion is unknown, never expired");
+        // The restart starts at the journal's floor, 1000; real time catches it up.
+        now.addAndGet(500);
         assertEquals(ProtoException.NOT_FOUND, code(() -> graced.get(TYPE, plain.keyOf(cert("a", 1)), NS, "")),
                 "the stamp written without grace expires once grace is added");
     }
@@ -465,8 +505,8 @@ class RecordStoreTest {
         s.shutdown();
         members.get(0).shutdown();
 
-        // The floor is in memory: after a restart, a clock behind the stamp is
-        // inside the grace (the journal-backed floor is later #89 work).
+        // After a restart the journal's floor (the stamping write's time) holds a
+        // clock behind the stamp at the stamp, which is inside the grace.
         now.set(900);
         var next = clocked(types, volume, now);
         assertEquals(1000, next.get(TYPE, key, NS, "").deletedAtMs, "behind the stamp is not past the grace");
@@ -513,6 +553,701 @@ class RecordStoreTest {
         assertEquals(1, s.rowCount());
         now.set(1500);
         assertEquals(ProtoException.NOT_FOUND, code(() -> s.get(TYPE, type.keyOf(a), NS, "")));
+    }
+
+    // -----------------------------------------------------------------------
+    // Expiry (stratum#89, D5): List, Watch, writes and the durable clock floor
+    // -----------------------------------------------------------------------
+
+    @Test
+    @Timeout(30)
+    void listAndWatchSnapshotsHideADeletionPastItsGrace(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var s = clocked(types, volume, now);
+        put(s, type, cert("a", 1));
+        put(s, type, cert("b", 0));
+        now.set(1200);
+        put(s, type, cert("c", 1));
+        put(s, type, cert("d", 0));
+        var registry = new java.util.HashMap<String, StratumRecordMaps.Handle>();
+        var plane = new StratumRecordMaps(() -> new StratumStores(s.hazelcast()), () -> s, () -> registry);
+        var caller = new Caller("{\"namespace\":\"" + NS + "\",\"sub\":\"owner\"}", "");
+        var handle = plane.createLetsEncryptCertQuery(caller, Query.OpenLetsEncryptCertQueryRequest.getDefaultInstance());
+        var pull = Query.PullLetsEncryptCertRequest.newBuilder().setQueryId(handle.getQueryId()).build();
+
+        now.set(1499);
+        assertEquals(java.util.Set.of(cert("a", 1), cert("b", 0), cert("c", 1), cert("d", 0)), scanAll(s));
+        var first = plane.listLetsEncryptCert(caller, pull, new CollectionRuntime.PageParams(2, null));
+        assertEquals(List.of(cert("a", 1), cert("b", 0)), first.items, "within its grace a soft deletion is listed");
+
+        // A page is one store time: c expires between the pages, so the later page
+        // leaves it out and nothing already returned is taken back.
+        now.set(1700);
+        var second = plane.listLetsEncryptCert(caller, pull, new CollectionRuntime.PageParams(2, first.nextAfter));
+        assertEquals(List.of(cert("d", 0)), second.items);
+        assertEquals(2, second.total);
+        assertEquals(java.util.Set.of(cert("b", 0), cert("d", 0)), scanAll(s), "a new query never sees them");
+        assertEquals(2, plane.getLetsEncryptCertCount(caller, handle).getCount());
+        List<LetsEncryptCert> snapshot = new ArrayList<>();
+        s.scanSnapshot(TYPE, LetsEncryptCert.class, snapshot);
+        assertEquals(java.util.Set.of(cert("b", 0), cert("d", 0)), java.util.Set.copyOf(snapshot));
+        snapshot.clear();
+        plane.watchLetsEncryptCertChanges(caller, Query.WatchLetsEncryptCertChangesRequest.newBuilder()
+                .setNamespace(NS).build()).snapshot.forEachRemaining(snapshot::add);
+        assertEquals(java.util.Set.of(cert("b", 0), cert("d", 0)), java.util.Set.copyOf(snapshot),
+                "a watch's snapshot never sees them");
+        snapshot.clear();
+        plane.watchLetsEncryptCert(caller, handle).snapshot.forEachRemaining(snapshot::add);
+        assertEquals(java.util.Set.of(cert("b", 0), cert("d", 0)), java.util.Set.copyOf(snapshot));
+    }
+
+    @Test
+    @Timeout(30)
+    void watchNeverHandsOnAnExpiredRow(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume) throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var s = clocked(types, volume, now);
+        Iterator<ChangeFeed.Change> live = s.feed().watch(TYPE, NS);
+        long x = put(s, type, cert("x", 0));
+        long a = put(s, type, cert("a", 1));
+        long b = put(s, type, cert("b", 0));
+        waitFor(() -> s.feed().lastRevision(TYPE) == b);
+        assertEquals(x, live.next().revision);
+        // Before a's deadline a resume across it relists too, and is not told that it expired.
+        var early = assertThrows(ProtoException.class, () -> s.watchRevision(TYPE, x, () -> 0));
+        assertEquals(ProtoException.OUT_OF_RANGE, early.getCode());
+        assertFalse(early.getMessage().contains("expired;"), early.getMessage());
+
+        now.set(1500);
+        // A change that reaches a watch after its row's deadline ends the watch.
+        var ended = assertThrows(io.grpc.StatusRuntimeException.class, live::next);
+        assertEquals(io.grpc.Status.Code.UNAVAILABLE, ended.getStatus().getCode());
+        // A new subscription's history starts after it.
+        assertEquals(b, s.feed().watch(TYPE, NS).next().revision);
+        // A resume that would need it relists; one after it does not.
+        assertEquals(ProtoException.OUT_OF_RANGE, code(() -> s.watchRevision(TYPE, x, () -> 0)));
+        assertEquals(b, s.watchRevision(TYPE, a, () -> b));
+        var registry = new java.util.HashMap<String, StratumRecordMaps.Handle>();
+        var plane = new StratumRecordMaps(() -> new StratumStores(s.hazelcast()), () -> s, () -> registry);
+        assertEquals(ProtoException.OUT_OF_RANGE, code(() -> plane.watchLetsEncryptCertChanges(
+                new Caller("{\"namespace\":\"" + NS + "\",\"sub\":\"owner\"}", ""),
+                Query.WatchLetsEncryptCertChangesRequest.newBuilder().setNamespace(NS).setFromRevision(x).build())),
+                "the generated Watch relists too");
+    }
+
+    /**
+     * A watch end that says a row expired is a hiding decision like a Get's or a page's: it waits for the
+     * journal's clock floor, so a restart with the wall clock behind the deadline (and the monotonic clock
+     * restarted with it) does not show the row to the watcher's relist. The restart is a shutdown, which
+     * appends nothing, so it leaves the journal as a crash would. Without the floor
+     * (mutant M16) the restart starts at the last write's floor, 1000, and the relist shows a again.
+     */
+    @Test
+    @Timeout(30)
+    void aWatchEndForAnExpiredRowSurvivesARestartBehindTheDeadline(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path volume) throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var mono = new java.util.concurrent.atomic.AtomicLong(50);
+        var s = clocked(types, new LocalRedoLog(volume), now, mono);
+        Iterator<ChangeFeed.Change> live = s.feed().watch(TYPE, NS);
+        long x = put(s, type, cert("x", 0));
+        long a = put(s, type, cert("a", 1));
+        waitFor(() -> s.feed().lastRevision(TYPE) == a);
+        assertEquals(x, live.next().revision);
+
+        now.set(1500);
+        mono.set(550);
+        var ended = assertThrows(io.grpc.StatusRuntimeException.class, live::next);
+        assertEquals(io.grpc.Status.Code.UNAVAILABLE, ended.getStatus().getCode());
+        assertTrue(ended.getStatus().getDescription().contains("expired"), ended.getStatus().getDescription());
+        restart();
+
+        now.set(1200);
+        mono.set(7);
+        var next = clocked(types, new LocalRedoLog(volume), now, mono);
+        assertEquals(java.util.Set.of(cert("x", 0)), scanAll(next), "the watcher's relist never shows a again");
+        assertEquals(ProtoException.NOT_FOUND, code(() -> next.get(TYPE, type.keyOf(cert("a", 1)), NS, "")));
+    }
+
+    /**
+     * The history cut is a hiding decision too: a new subscription leaves the expired change out only once the
+     * journal's floor keeps its deadline. Without the floor (mutant M17) a restart behind the deadline shows the
+     * row that subscription was never handed.
+     */
+    @Test
+    @Timeout(30)
+    void aHistoryCutSurvivesARestartBehindTheDeadline(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var mono = new java.util.concurrent.atomic.AtomicLong(50);
+        var s = clocked(types, new LocalRedoLog(volume), now, mono);
+        put(s, type, cert("a", 1));
+        long b = put(s, type, cert("b", 0));
+        waitFor(() -> s.feed().lastRevision(TYPE) == b);
+
+        now.set(1500);
+        mono.set(550);
+        assertEquals(b, s.feed().watch(TYPE, NS).next().revision, "the history is cut after a");
+        restart();
+
+        now.set(1200);
+        mono.set(7);
+        var next = clocked(types, new LocalRedoLog(volume), now, mono);
+        assertEquals(java.util.Set.of(cert("b", 0)), scanAll(next), "a relist never shows a again");
+        assertEquals(ProtoException.NOT_FOUND, code(() -> next.get(TYPE, type.keyOf(cert("a", 1)), NS, "")));
+    }
+
+    /**
+     * The watch runtime interrupts a drain when its last watcher leaves, and the drain is the thread that
+     * reaches an expired change. Its floor append runs on the store's own thread, so the interrupt only stops
+     * the drain waiting: the watch ends without saying why, the append completes, and the journal stays usable.
+     * Run on the drain (mutant M18), the interrupt fails the append and loses the journal.
+     */
+    @Test
+    @Timeout(30)
+    void aDrainInterruptedDuringTheFloorAppendLeavesTheJournalUsable(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path volume) throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var mono = new java.util.concurrent.atomic.AtomicLong(50);
+        var pause = new java.util.concurrent.atomic.AtomicBoolean();
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var s = clocked(types, new LocalRedoLog(volume, (base, frame) -> {
+            if (pause.getAndSet(false)) {
+                entered.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+            com.github.tacplusdev.stratum.model.chassis.diskstore.AppendLog.append(base, LocalRedoLog.JOURNAL, frame, 0600);
+        }), now, mono);
+        Iterator<ChangeFeed.Change> live = s.feed().watch(TYPE, NS);
+        long x = put(s, type, cert("x", 0));
+        long a = put(s, type, cert("a", 1));
+        waitFor(() -> s.feed().lastRevision(TYPE) == a);
+        assertEquals(x, live.next().revision);
+
+        var drainThread = new java.util.concurrent.atomic.AtomicReference<Thread>();
+        ExecutorService drain = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "drain");
+            drainThread.set(t);
+            return t;
+        });
+        try {
+            // Read before the pause: nextSeq() takes the ticket lock, which the paused append holds.
+            long seq = s.nextSeq();
+            now.set(1500);
+            mono.set(550);
+            pause.set(true);
+            Future<ChangeFeed.Change> next = drain.submit(live::next);
+            assertTrue(entered.await(10, TimeUnit.SECONDS), "the floor append started");
+            // Nothing else holds a lock the drain takes in the store, so it parks there only in
+            // holdExpiry's wait for the hold thread.
+            waitFor(() -> next.isDone() || parkedInStore(drainThread.get()));
+            assertFalse(next.isDone(), "the drain waits for the floor");
+            drainThread.get().interrupt();
+            var failure = assertThrows(java.util.concurrent.ExecutionException.class,
+                    () -> next.get(10, TimeUnit.SECONDS));
+            var ended = (io.grpc.StatusRuntimeException) failure.getCause();
+            assertEquals(io.grpc.Status.Code.UNAVAILABLE, ended.getStatus().getCode());
+            assertFalse(ended.getStatus().getDescription().contains("expired"), ended.getStatus().getDescription());
+            release.countDown();
+            // A page at 1500 hides a. Its floor wait returns at once if the hold's floor is acked, or else
+            // waits for its turn after the hold's append. Either way it answers only if that append was acked:
+            // a failed one leaves the store out of sync, and nothing here replays.
+            assertEquals(java.util.Set.of(cert("x", 0)), scanAll(s));
+            assertTrue(s.inSync(), "the journal took the floor, with no replay");
+            assertEquals(seq + 1, s.nextSeq(), "only the hold appended: its floor covers a, so the page appended nothing");
+        } finally {
+            release.countDown();
+            drain.shutdownNow();
+        }
+        restart();
+
+        // Only the hold's append journalled 1500.
+        now.set(1200);
+        mono.set(7);
+        var next = clocked(types, new LocalRedoLog(volume), now, mono);
+        assertEquals(java.util.Set.of(cert("x", 0)), scanAll(next), "the floor was kept");
+    }
+
+    /**
+     * The floor wait takes the store's gate on its own thread, behind any replay queued for it, so a caller
+     * holding the gate could deadlock with that replay. Such a call is refused, and the watch ends without
+     * saying why. Without the refusal (mutant M19) the wait goes ahead under the gate, and the cut with it.
+     */
+    @Test
+    @Timeout(30)
+    void aFloorWaitUnderTheGateIsRefused(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var mono = new java.util.concurrent.atomic.AtomicLong(50);
+        var s = clocked(types, new LocalRedoLog(volume), now, mono);
+        put(s, type, cert("a", 1));
+        long b = put(s, type, cert("b", 0));
+        waitFor(() -> s.feed().lastRevision(TYPE) == b);
+        now.set(1500);
+        mono.set(550);
+        var inside = new java.util.concurrent.atomic.AtomicReference<Iterator<ChangeFeed.Change>>();
+        // watchRevision runs its snapshot under the gate.
+        s.watchRevision(TYPE, 0, () -> {
+            inside.set(s.feed().watch(TYPE, NS));
+            return 0;
+        });
+        var ended = assertThrows(io.grpc.StatusRuntimeException.class, inside.get()::next);
+        assertEquals(io.grpc.Status.Code.UNAVAILABLE, ended.getStatus().getCode());
+        assertFalse(ended.getStatus().getDescription().contains("expired"), ended.getStatus().getDescription());
+        assertEquals(b, s.feed().watch(TYPE, NS).next().revision, "outside the gate the same cut goes ahead");
+    }
+
+    @Test
+    @Timeout(30)
+    void replayNeverRedeliversAnExpiredRow(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var log = new LocalRedoLog(volume);
+        var s = clocked(types, log, now, now);
+        long b = put(s, type, cert("b", 0));
+        var watch = s.feed().watch(TYPE, NS);
+        assertEquals(b, watch.next().revision);
+        // A flagged write forced to the journal but never applied, stamped 1000.
+        log.append(RedoAppend.newBuilder().setDurability(type.durability()).setSeq(s.nextSeq())
+                .addChanges(putChange(cert("a", 1), b + 1).toBuilder().setDeletedAtMs(1000)).build()).join();
+        assertEquals(ProtoException.UNAVAILABLE, code(() -> put(s, type, cert("c", 0))));
+        now.set(1600);
+        s.catchUp();
+        var ended = assertThrows(io.grpc.StatusRuntimeException.class, watch::next,
+                "the replayed change is past its deadline: never delivered as live");
+        assertEquals(io.grpc.Status.Code.UNAVAILABLE, ended.getStatus().getCode());
+        assertEquals(ProtoException.NOT_FOUND, code(() -> s.get(TYPE, type.keyOf(cert("a", 1)), NS, "")));
+        assertEquals(java.util.Set.of(cert("b", 0)), scanAll(s));
+    }
+
+    @Test
+    @Timeout(30)
+    void undeleteAfterTheDeadlineIsRefusedBeforeAnyPurge(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var s = clocked(types, volume, now);
+        long a = put(s, type, cert("a", 1));
+        put(s, type, cert("b", 1));
+        var key = type.keyOf(cert("a", 1));
+        var local = type.durability();
+        now.set(1499);
+        put(s, type, cert("b", 0));
+        assertEquals(0, s.get(TYPE, type.keyOf(cert("b", 0)), NS, "").deletedAtMs, "inside the grace it may come back");
+
+        now.set(1500);
+        assertEquals(ProtoException.FAILED_PRECONDITION, code(() -> put(s, type, cert("a", 0))), "no undelete");
+        assertEquals(ProtoException.FAILED_PRECONDITION, code(() -> put(s, type, cert("a", 2))), "no rewrite");
+        assertEquals(ProtoException.NOT_FOUND,
+                code(() -> s.write(WriteOp.replaceIfRevision(type, cert("a", 0), a, local), "")));
+        assertEquals(ProtoException.NOT_FOUND,
+                code(() -> s.write(WriteOp.replaceIfRevision(type, cert("a", 0), a + 99, local), "")),
+                "a stale revision is not told the hidden row's revision");
+        assertEquals(ProtoException.PERMISSION_DENIED, code(() -> put(s, type, cert("a", "/tenants/other01", 0))),
+                "another namespace learns nothing about the deletion");
+        assertEquals(ProtoException.ALREADY_EXISTS,
+                code(() -> s.write(WriteOp.insertIfAbsent(type, cert("a", "/tenants/other01", 0), local), "")));
+        assertEquals(ProtoException.NOT_FOUND, code(() -> s.write(WriteOp.replaceIfPresent(type, cert("a", 0), local), "")));
+        assertEquals(ProtoException.NOT_FOUND, code(() -> s.write(WriteOp.delete(type, key, NS, local), "")));
+        assertEquals(ProtoException.FAILED_PRECONDITION,
+                code(() -> s.write(WriteOp.insertIfAbsent(type, cert("a", 0), local), "")), "no re-create");
+        assertEquals(ProtoException.FAILED_PRECONDITION, code(() -> s.apply(ops(put(cert("z", 0)), put(cert("a", 0))))),
+                "one refused op refuses the whole Apply");
+        assertNull(rows(s).get("z"));
+
+        // The first refusal waited for the floor: neither a clock stepped back nor a
+        // restart behind the deadline reopens it.
+        now.set(1200);
+        assertEquals(ProtoException.FAILED_PRECONDITION, code(() -> put(s, type, cert("a", 0))));
+        restart();
+        var next = clocked(types, volume, now);
+        assertEquals(ProtoException.FAILED_PRECONDITION, code(() -> put(next, type, cert("a", 0))));
+        assertEquals(ProtoException.NOT_FOUND, code(() -> next.get(TYPE, key, NS, "")));
+    }
+
+    /**
+     * Another namespace's write to an expired row is refused exactly as on a live row: the same answer, and
+     * no floor appended or waited for, which would tell that caller the row's deletion has expired.
+     */
+    @Test
+    @Timeout(30)
+    void anotherNamespacesWriteToAnExpiredRowAnswersAsForALiveRow(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path volume) throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var s = clocked(types, volume, now);
+        put(s, type, cert("a", 1));
+        put(s, type, cert("b", 0));
+        var local = type.durability();
+        String other = "/tenants/other01";
+        now.set(1500);
+        long seq = s.nextSeq();
+        for (String id : List.of("b", "a")) {
+            String row = id.equals("a") ? "expired a" : "live b";
+            assertEquals(ProtoException.PERMISSION_DENIED, code(() -> put(s, type, cert(id, other, 0))), row);
+            assertEquals(ProtoException.ALREADY_EXISTS,
+                    code(() -> s.write(WriteOp.insertIfAbsent(type, cert(id, other, 0), local), "")), row);
+            assertEquals(ProtoException.NOT_FOUND,
+                    code(() -> s.write(WriteOp.replaceIfPresent(type, cert(id, other, 0), local), "")), row);
+            assertEquals(ProtoException.NOT_FOUND,
+                    code(() -> s.write(WriteOp.delete(type, type.keyOf(cert(id, 0)), other, local), "")), row);
+            assertEquals(seq, s.nextSeq(), row + ": nothing appended, so no floor either");
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void anUndeleteDecidedBeforeTheDeadlineIsNotHiddenByAConcurrentPage(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path volume) throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var pause = new java.util.concurrent.atomic.AtomicBoolean();
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var log = new LocalRedoLog(volume, (base, frame) -> {
+            if (pause.getAndSet(false)) {
+                entered.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+            com.github.tacplusdev.stratum.model.chassis.diskstore.AppendLog.append(base, LocalRedoLog.JOURNAL, frame, 0600);
+        });
+        var s = clocked(types, log, now, now);
+        put(s, type, cert("a", 1));
+        put(s, type, cert("b", 0));
+
+        ExecutorService writer = Executors.newSingleThreadExecutor();
+        var reader = new java.util.concurrent.atomic.AtomicReference<Thread>();
+        ExecutorService pages = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "page");
+            reader.set(t);
+            return t;
+        });
+        try {
+            // The undelete takes its time (1499) and its turn, then waits on the journal.
+            now.set(1499);
+            pause.set(true);
+            Future<Long> undelete = writer.submit(() -> put(s, type, cert("a", 0)));
+            assertTrue(entered.await(10, TimeUnit.SECONDS));
+            // A page at the deadline finds a still flagged in its reader. It may not
+            // answer with a hidden until every earlier turn has been applied.
+            now.set(1500);
+            Future<java.util.Set<LetsEncryptCert>> filtered = pages.submit(() -> {
+                java.util.Set<LetsEncryptCert> seen = new java.util.HashSet<>();
+                s.scan(TYPE, LetsEncryptCert.class, row -> !"a".equals(row.getCertSetId()), seen::add);
+                return seen;
+            });
+            assertEquals(java.util.Set.of(cert("b", 0)), filtered.get(10, TimeUnit.SECONDS),
+                    "a page whose filter leaves a out decides nothing about a, so it neither waits nor hides");
+            Future<java.util.Set<LetsEncryptCert>> page = pages.submit(() -> scanAll(s));
+            // The page has hidden a and is waiting for the floor, behind the undelete's turn. Nothing
+            // else holds the gate or the clock's lock, so holdTime is its only wait in the store.
+            waitFor(() -> page.isDone() || parkedInStore(reader.get()));
+            assertFalse(page.isDone(), "the page must wait for the undelete's turn");
+            release.countDown();
+            undelete.get(10, TimeUnit.SECONDS);
+            var failure = assertThrows(java.util.concurrent.ExecutionException.class,
+                    () -> page.get(10, TimeUnit.SECONDS));
+            assertEquals(ProtoException.UNAVAILABLE, ((ProtoException) failure.getCause()).getCode(),
+                    "a row it hid is back: the page is retried, not answered");
+            assertEquals(java.util.Set.of(cert("a", 0), cert("b", 0)), scanAll(s));
+        } finally {
+            release.countDown();
+            writer.shutdownNow();
+            pages.shutdownNow();
+        }
+    }
+
+    /**
+     * The Get counterpart of the page race: an undelete decided at 1499 waits on the journal while a Get at
+     * 1500 arrives. The undelete holds the entry's lock from before its ticket until it is applied, and the
+     * Get takes that lock before it reads the row, so the Get reads the undeleted row; it never answers
+     * NOT_FOUND for a row that is then back. Without the Get's entry lock (mutant M12) it reads a still
+     * flagged, waits in holdTime behind the undelete's turn and answers NOT_FOUND.
+     */
+    @Test
+    @Timeout(30)
+    void aGetAtTheDeadlineWaitsForAnUndeleteDecidedBeforeIt(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var pause = new java.util.concurrent.atomic.AtomicBoolean();
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var log = new LocalRedoLog(volume, (base, frame) -> {
+            if (pause.getAndSet(false)) {
+                entered.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+            com.github.tacplusdev.stratum.model.chassis.diskstore.AppendLog.append(base, LocalRedoLog.JOURNAL, frame, 0600);
+        });
+        var s = clocked(types, log, now, now);
+        put(s, type, cert("a", 1));
+        var key = type.keyOf(cert("a", 1));
+
+        ExecutorService writer = Executors.newSingleThreadExecutor();
+        var reader = new java.util.concurrent.atomic.AtomicReference<Thread>();
+        ExecutorService gets = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "get");
+            reader.set(t);
+            return t;
+        });
+        try {
+            now.set(1499);
+            pause.set(true);
+            Future<Long> undelete = writer.submit(() -> put(s, type, cert("a", 0)));
+            assertTrue(entered.await(10, TimeUnit.SECONDS));
+            now.set(1500);
+            Future<RecordStore.Stored> get = gets.submit(() -> s.get(TYPE, key, NS, ""));
+            // Parked before it answers: on the entry's lock, which the undelete holds (or, had it read
+            // the flagged row, in holdTime behind the undelete's turn).
+            waitFor(() -> get.isDone() || parkedInStore(reader.get()));
+            assertFalse(get.isDone(), "the Get must wait for the undelete");
+            release.countDown();
+            long revision = undelete.get(10, TimeUnit.SECONDS);
+            RecordStore.Stored stored = get.get(10, TimeUnit.SECONDS);
+            assertEquals(revision, stored.revision, "the Get answers the undeleted row");
+            assertEquals(0, stored.deletedAtMs);
+            assertEquals(revision, s.get(TYPE, key, NS, "").revision);
+        } finally {
+            release.countDown();
+            writer.shutdownNow();
+            gets.shutdownNow();
+        }
+    }
+
+    /**
+     * Whether {@code t} is parked (waiting or blocked) with a {@link RecordStore} frame on its stack. Matched
+     * by class, not by method name, so renaming a method cannot turn a race test into a timeout. It matches
+     * any wait in the store, so each caller says why its reader has only the one wait there: in these tests
+     * no other thread holds the gate or the clock's lock while the reader runs.
+     */
+    private static boolean parkedInStore(Thread t) {
+        Thread.State state = t.getState();
+        if (state != Thread.State.WAITING && state != Thread.State.TIMED_WAITING && state != Thread.State.BLOCKED) {
+            return false;
+        }
+        for (StackTraceElement frame : t.getStackTrace()) {
+            if (frame.getClassName().equals(RecordStore.class.getName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Test
+    @Timeout(30)
+    void aReadingBeforeTheFirstReplayDoesNotHoldTheStoreTimeBelowTheFloor(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path volume) throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(10_000);
+        var s = clocked(types, volume, now);
+        put(s, type, cert("a", 1));
+        var key = type.keyOf(cert("a", 1));
+        now.set(10_500);
+        assertEquals(ProtoException.NOT_FOUND, code(() -> s.get(TYPE, key, NS, "")), "hidden at 10 500, journalled");
+        restart();
+
+        now.set(1000);
+        var next = new RecordStore(member(), types, new LocalRedoLog(volume), Duration.ofSeconds(5), new EntryLocks(),
+                t -> {}, now::get, now::get, RecordStore.DEFAULT_CLOCK_MAX_FORWARD,
+                RecordStore.DEFAULT_CLOCK_CATCH_UP_PERCENT);
+        stores.add(next);
+        // A watch reads the store's time before this member has replayed, starting it at the
+        // wall clock, 1000. No production path does this today; startClock must not depend on that.
+        next.feed().deliver(new ChangeFeed.Committed(List.of(new ChangeFeed.Change(TYPE, "k", ChangeFeed.Kind.ADD,
+                NS, new byte[0], 1, 20_000))));
+        next.feed().watch(TYPE, NS);
+        next.catchUp();
+        assertEquals(ProtoException.NOT_FOUND, code(() -> next.get(TYPE, key, NS, "")),
+                "the journal's floor still holds the store's time at 10 500");
+    }
+
+    @Test
+    void theClockSettingsAreValidated() {
+        var hz = member();
+        for (int percent : new int[] {0, -1, 101}) {
+            assertThrows(IllegalArgumentException.class, () -> new RecordStore(hz, new StratumRecordTypes(),
+                    new InMemoryRedoLog(), Duration.ofSeconds(5), Duration.ofHours(1), percent), "percent " + percent);
+        }
+        assertThrows(IllegalArgumentException.class, () -> new RecordStore(hz, new StratumRecordTypes(),
+                new InMemoryRedoLog(), Duration.ofSeconds(5), Duration.ZERO, 5));
+        stores.add(new RecordStore(hz, new StratumRecordTypes(), new InMemoryRedoLog(), Duration.ofSeconds(5),
+                Duration.ofSeconds(1), 1));
+        stores.add(new RecordStore(hz, new StratumRecordTypes(), new InMemoryRedoLog(), Duration.ofSeconds(5),
+                Duration.ofSeconds(1), 100));
+    }
+
+    @Test
+    @Timeout(30)
+    void aHiddenRowStaysHiddenAfterARestartBehindItsDeadline(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var s = clocked(types, volume, now);
+        put(s, type, cert("a", 1));
+        put(s, type, cert("b", 0));
+        now.set(1100);
+        put(s, type, cert("c", 1));
+        now.set(1500);
+        assertEquals(ProtoException.NOT_FOUND, code(() -> s.get(TYPE, type.keyOf(cert("a", 1)), NS, "")),
+                "a Get alone hides a, deadline 1500");
+        restart();
+
+        // Each decision waited for the journal's clock floor, so a restart with the
+        // wall clock back between the stamps and the deadlines shows nothing again.
+        now.set(1200);
+        var between = clocked(types, volume, now);
+        assertEquals(ProtoException.NOT_FOUND, code(() -> between.get(TYPE, type.keyOf(cert("a", 1)), NS, "")));
+        assertEquals(1100, between.get(TYPE, type.keyOf(cert("c", 1)), NS, "").deletedAtMs, "c is inside its grace");
+        now.set(1600);
+        assertEquals(java.util.Set.of(cert("b", 0)), scanAll(between), "a page hides c, deadline 1600");
+        long seq = between.nextSeq();
+        now.set(1700);
+        assertEquals(java.util.Set.of(cert("b", 0)), scanAll(between));
+        assertEquals(ProtoException.NOT_FOUND, code(() -> between.get(TYPE, type.keyOf(cert("c", 1)), NS, "")));
+        assertEquals(seq, between.nextSeq(), "the floor is acked past c's deadline: a later page or Get appends nothing");
+        restart();
+
+        now.set(1200);
+        var next = clocked(types, volume, now);
+        assertEquals(ProtoException.NOT_FOUND, code(() -> next.get(TYPE, type.keyOf(cert("a", 1)), NS, "")));
+        assertEquals(ProtoException.NOT_FOUND, code(() -> next.get(TYPE, type.keyOf(cert("c", 1)), NS, "")));
+        assertEquals(java.util.Set.of(cert("b", 0)), scanAll(next));
+        assertEquals(ProtoException.FAILED_PRECONDITION, code(() -> put(next, type, cert("c", 0))));
+    }
+
+    @Test
+    @Timeout(60)
+    void aWildForwardJumpMovesTheStoreTimeOnlySoFar(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        // A bound of 10 s and a catch-up rate of 5 %; the deletions' grace is a week.
+        var types = flaggedTypes(Duration.ofDays(7));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1_000_000);
+        var mono = new java.util.concurrent.atomic.AtomicLong();
+        var bound = Duration.ofSeconds(10);
+        var s = clocked(types, new LocalRedoLog(volume), now::get, mono, bound, 5);
+        put(s, type, cert("a", 1));
+        var a = type.keyOf(cert("a", 1));
+        assertEquals(1_000_000, s.get(TYPE, a, NS, "").deletedAtMs, "a new journal believes its first reading");
+        // 200 s of real time fills the slack to the bound (5 % of 200 s).
+        now.set(1_200_000);
+        mono.set(200_000);
+        put(s, type, cert("live", 0));
+
+        now.set(1_000_000_000_000L);
+        mono.set(200_100);
+        put(s, type, cert("b", 1));
+        assertEquals(1_210_100, s.get(TYPE, type.keyOf(cert("b", 1)), NS, "").deletedAtMs,
+                "the jump moves the store's time by the elapsed time plus the bound, no further");
+        mono.set(200_200);
+        put(s, type, cert("c", 1));
+        assertEquals(1_210_205, s.get(TYPE, type.keyOf(cert("c", 1)), NS, "").deletedAtMs,
+                "then at most 5 % faster than real time");
+
+        // A crash loop with the wild clock: a start has no slack, so restarts add nothing.
+        RecordStore last = s;
+        for (int i = 0; i < 5; i++) {
+            restart();
+            mono.set(0);
+            last = clocked(types, new LocalRedoLog(volume), now::get, mono, bound, 5);
+            put(last, type, cert("d", 1));
+            assertEquals(1_210_205, last.get(TYPE, type.keyOf(cert("d", 1)), NS, "").deletedAtMs, "restart " + i);
+            put(last, type, cert("d", 0));
+        }
+
+        // The wild clock lasts a day, read every 100 s: the store's time gains 5 % of it, 72 min, not a day.
+        for (int i = 1; i <= 864; i++) {
+            mono.set(100_000L * i);
+            assertEquals(1_000_000, last.get(TYPE, a, NS, "").deletedAtMs);
+        }
+        put(last, type, cert("e", 1));
+        assertEquals(1_210_205 + 864 * 105_000, last.get(TYPE, type.keyOf(cert("e", 1)), NS, "").deletedAtMs);
+
+        // Corrected, and restarted: the journal's floor is where the store's time was,
+        // not the wild clock, and real time overtakes it.
+        long floor = 1_210_205 + 864 * 105_000;
+        now.set(floor - 4_330_000);
+        restart();
+        mono.set(0);
+        var next = clocked(types, new LocalRedoLog(volume), now::get, mono, bound, 5);
+        put(next, type, cert("f", 1));
+        assertEquals(floor, next.get(TYPE, type.keyOf(cert("f", 1)), NS, "").deletedAtMs);
+        now.addAndGet(4_400_000);
+        mono.set(4_400_000);
+        put(next, type, cert("g", 1));
+        assertEquals(floor + 70_000, next.get(TYPE, type.keyOf(cert("g", 1)), NS, "").deletedAtMs);
+        assertEquals(1_000_000, next.get(TYPE, a, NS, "").deletedAtMs, "a is still inside its grace");
+    }
+
+    @Test
+    @Timeout(60)
+    void aStoreRestartedAfterALongDowntimeCatchesUp(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var types = flaggedTypes(Duration.ofDays(7));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1_000_000);
+        var mono = new java.util.concurrent.atomic.AtomicLong();
+        var bound = Duration.ofSeconds(10);
+        clocked(types, new LocalRedoLog(volume), now::get, mono, bound, 5);
+        var a = type.keyOf(cert("a", 1));
+        put(stores.get(0), type, cert("a", 1));
+        restart();
+
+        // Down for 100 s: the store starts at its floor, without slack.
+        now.set(1_100_000);
+        var s = clocked(types, new LocalRedoLog(volume), now::get, mono, bound, 5);
+        var b = type.keyOf(cert("b", 1));
+        put(s, type, cert("b", 1));
+        assertEquals(1_000_000, s.get(TYPE, b, NS, "").deletedAtMs);
+        // Read every 5 s of real time, it gains 5 % more, 250 ms a reading: 100 s behind,
+        // it meets the wall clock after 400 readings, 2000 s.
+        for (int i = 1; i <= 400; i++) {
+            mono.set(5000L * i);
+            now.set(1_100_000 + 5000L * i);
+            s.get(TYPE, a, NS, "");
+            if (i == 200) {
+                put(s, type, cert("b", 0));
+                put(s, type, cert("b", 1));
+                assertEquals(2_050_000, s.get(TYPE, b, NS, "").deletedAtMs, "50 s behind the wall clock");
+            }
+        }
+        put(s, type, cert("b", 0));
+        put(s, type, cert("b", 1));
+        assertEquals(3_100_000, s.get(TYPE, b, NS, "").deletedAtMs);
     }
 
     @Test
@@ -1347,7 +2082,7 @@ class RecordStoreTest {
         assertTrue(rows(s).evict("a"));
         assertTrue(rows(s).evict("b"));
         var snapshot = new ArrayList<LetsEncryptCert>();
-        long cursor = s.watchRevision(0, () -> s.scanSnapshot(TYPE, LetsEncryptCert.class, snapshot));
+        long cursor = s.watchRevision(TYPE, 0, () -> s.scanSnapshot(TYPE, LetsEncryptCert.class, snapshot));
         assertEquals(live, cursor);
         assertEquals(2, snapshot.size());
         assertTrue(snapshot.containsAll(List.of(cert("a", 1), cert("b", 2))));
@@ -1364,7 +2099,7 @@ class RecordStoreTest {
         var ended = assertThrows(io.grpc.StatusRuntimeException.class, watch::next);
         assertEquals(io.grpc.Status.Code.UNAVAILABLE, ended.getStatus().getCode());
         // The snapshot cursor predates the applied delete: resuming from it must relist.
-        assertEquals(ProtoException.OUT_OF_RANGE, code(() -> s.watchRevision(cursor, () -> 0)));
+        assertEquals(ProtoException.OUT_OF_RANGE, code(() -> s.watchRevision(TYPE, cursor, () -> 0)));
         assertTrue(rows(s).evict("b"));
         snapshot.clear();
         assertEquals(live + 2, s.scanSnapshot(TYPE, LetsEncryptCert.class, snapshot));

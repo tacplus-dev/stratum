@@ -278,7 +278,8 @@ public class StratumHandler extends StratumVServiceBase {
                 memberNetwork(tenant), StratumMapConfig.configuredBackupCount(), StratumMapConfig.configuredZone()));
         try {
             RecordStore s = new RecordStore(hz, new StratumRecordTypes(),
-                    new GrpcRedoLog(sm.getGrpcClients().sys().redo()), ackTimeout);
+                    new GrpcRedoLog(sm.getGrpcClients().sys().redo()), ackTimeout,
+                    Duration.ofMillis(cfg.getStoreClockMaxForwardMs()), cfg.getStoreClockCatchUpPercent());
             stores = new StratumStores(hz);
             store = s;
             this.config = cfg;

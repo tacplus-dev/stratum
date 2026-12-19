@@ -31,7 +31,10 @@ import com.github.tacplusdev.stratum.model.types.sys.spec.Spec.Durability;
 /**
  * One tenant's ordered Apply journal on an exclusively attached local volume.
  * AppendLog forces one complete line per Apply. The checksum covers the generated
- * protobuf, including its sequence. No snapshot or segment retirement yet.
+ * protobuf, including its sequence. No snapshot or segment retirement yet. One
+ * that is added must keep the latest PUT of the store's clock floor
+ * ({@code RecordStore.CLOCK_FLOOR_TYPE}) with its {@code deleted_at_ms}, or a row
+ * hidden before a restart can come back (stratum#89, D5).
  */
 final class LocalRedoLog implements RedoLog, AutoCloseable {
     static final String JOURNAL = "stratum.log";

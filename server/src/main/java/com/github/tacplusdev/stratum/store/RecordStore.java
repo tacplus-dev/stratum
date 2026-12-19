@@ -15,6 +15,8 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -125,6 +127,26 @@ public final class RecordStore {
     /** How far past a write's revisions the floor is raised, so few appends carry it. */
     static final long REVISION_FLOOR_STEP = 1024;
 
+    /**
+     * The journal's clock floor (stratum#89, decision D5): one entry, never
+     * deleted, whose {@code deleted_at_ms} is at least every time the store has
+     * decided anything by, carried in the field that holds the store's other
+     * times (deletion stamps). Like {@link #REVISION_FLOOR_TYPE}, not a record
+     * type: a replay only reads it, and the store's time after the replay starts
+     * there, so a row hidden before a restart stays hidden after it whatever the
+     * wall clock says. Only the local journal carries it, since only it stamps.
+     * Compaction cannot lose it today: {@link LocalRedoLog} neither compacts nor
+     * retires segments, and the remote redo never receives it. A replay reads it
+     * from snapshot entries as well as the tail, so a compaction added later keeps
+     * it if it keeps the entry's latest PUT whole, {@code deleted_at_ms} included.
+     */
+    static final String CLOCK_FLOOR_TYPE = "stratum/clock-floor";
+    private static final RedoKey CLOCK_FLOOR_KEY = RedoKey.newBuilder().setStringKey("floor").build();
+    /** How far one forward jump of the wall clock may move the store's time; see {@link #clock}. */
+    public static final Duration DEFAULT_CLOCK_MAX_FORWARD = Duration.ofHours(1);
+    /** How much faster than real time the store's time may run to catch up; see {@link #clock}. */
+    public static final int DEFAULT_CLOCK_CATCH_UP_PERCENT = 5;
+
     private static final String USER_CONTEXT_KEY = "stratum.record-store";
 
     private final HazelcastInstance hz;
@@ -135,7 +157,17 @@ public final class RecordStore {
     private final EntryLocks locks;
     private final Consumer<String> onSequencerWork;
     private final LongSupplier nowMs;
-    private final ChangeFeed feed = new ChangeFeed();
+    /** A monotonic clock in milliseconds, which bounds how far the wall clock may move the store's time. */
+    private final LongSupplier monoMs;
+    private final long clockMaxForwardMs;
+    private final int clockCatchUpPercent;
+    private final ChangeFeed feed = new ChangeFeed(this::clock, this::holdExpiry);
+    /** Appends the floors the feed waits for ({@link #holdExpiry}); never interrupted. Its thread starts on first use. */
+    private final ExecutorService feedHolds = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "stratum-feed-hold");
+        t.setDaemon(true);
+        return t;
+    });
     private final IMap<String, Long> revisions;
     private final IMap<String, Long> meta;
     private final ITopic<ChangeFeed.Committed> changes;
@@ -151,13 +183,33 @@ public final class RecordStore {
     /** The revision floor appended to the log; no revision above it is handed out before it is acked. */
     private long revisionFloor;
     private long recoveredThrough;
+    /** The clock floor appended to the journal, acked or not. */
+    private long appendedClockFloor;
+    /**
+     * The clock floor the journal is known to hold: every append up to it is acked.
+     * Only the local journal carries a floor, and it acks an append only once the
+     * line is forced (it takes LOCAL appends only, and a line it may not have forced
+     * makes the volume need recovery), so every ack counted here is fsynced,
+     * including a floor that rode on another write's append.
+     */
+    private volatile long ackedClockFloor;
     private long nextTicket;
     private long turn;
     private volatile boolean inSync;
     private volatile boolean readable;
 
     public RecordStore(HazelcastInstance hz, RecordTypes types, RedoLog redo, Duration ackTimeout) {
-        this(hz, types, redo, ackTimeout, new EntryLocks());
+        this(hz, types, redo, ackTimeout, DEFAULT_CLOCK_MAX_FORWARD, DEFAULT_CLOCK_CATCH_UP_PERCENT);
+    }
+
+    /**
+     * {@code clockMaxForward} bounds how far one forward jump of the wall clock moves the store's time, and
+     * {@code clockCatchUpPercent} how much faster than real time it may run after that (see {@link #clock}).
+     */
+    public RecordStore(HazelcastInstance hz, RecordTypes types, RedoLog redo, Duration ackTimeout,
+                       Duration clockMaxForward, int clockCatchUpPercent) {
+        this(hz, types, redo, ackTimeout, new EntryLocks(), traceId -> { }, System::currentTimeMillis,
+                () -> System.nanoTime() / 1_000_000, clockMaxForward, clockCatchUpPercent);
     }
 
     RecordStore(HazelcastInstance hz, RecordTypes types, RedoLog redo, Duration ackTimeout, EntryLocks locks) {
@@ -172,7 +224,23 @@ public final class RecordStore {
 
     RecordStore(HazelcastInstance hz, RecordTypes types, RedoLog redo, Duration ackTimeout, EntryLocks locks,
                 Consumer<String> onSequencerWork, LongSupplier nowMs) {
+        this(hz, types, redo, ackTimeout, locks, onSequencerWork, nowMs, () -> System.nanoTime() / 1_000_000,
+                DEFAULT_CLOCK_MAX_FORWARD, DEFAULT_CLOCK_CATCH_UP_PERCENT);
+    }
+
+    RecordStore(HazelcastInstance hz, RecordTypes types, RedoLog redo, Duration ackTimeout, EntryLocks locks,
+                Consumer<String> onSequencerWork, LongSupplier nowMs, LongSupplier monoMs, Duration clockMaxForward,
+                int clockCatchUpPercent) {
+        if (clockMaxForward.toMillis() <= 0) {
+            throw new IllegalArgumentException("the clock's forward bound must be positive");
+        }
+        if (clockCatchUpPercent < 1 || clockCatchUpPercent > 100) {
+            throw new IllegalArgumentException("the clock's catch-up rate must be 1 to 100 percent");
+        }
         this.nowMs = nowMs;
+        this.monoMs = monoMs;
+        this.clockMaxForwardMs = clockMaxForward.toMillis();
+        this.clockCatchUpPercent = clockCatchUpPercent;
         this.hz = hz;
         this.types = types;
         this.redo = redo;
@@ -259,9 +327,12 @@ public final class RecordStore {
     /**
      * Local replay restores rows and the durable revision floor, but not a
      * contiguous change history. A cursor below that floor could miss deletes.
-     * Keep the check and snapshot in the same replay generation.
+     * Keep the check and snapshot in the same replay generation. A cursor from
+     * before a change of {@code type} whose row has since expired relists too:
+     * the feed no longer hands that change on (D5), and the watcher would keep
+     * the row as it last saw it.
      */
-    public long watchRevision(long fromRevision, LongSupplier snapshot) {
+    public long watchRevision(String type, long fromRevision, LongSupplier snapshot) {
         if (localIndex == null) {
             return snapshot.getAsLong();
         }
@@ -271,6 +342,11 @@ public final class RecordStore {
             if (fromRevision > 0 && fromRevision < recoveredThrough) {
                 throw new ProtoException(ProtoException.OUT_OF_RANGE,
                         "watch predates local replay; request a fresh snapshot from revision zero");
+            }
+            if (fromRevision > 0 && feed.resumeMustRelist(type, fromRevision)) {
+                throw new ProtoException(ProtoException.OUT_OF_RANGE,
+                        "this watch would resume across a soft deletion, which can expire before it is handed on;"
+                                + " request a fresh snapshot from revision zero");
             }
             return Math.max(recoveredThrough, snapshot.getAsLong());
         } finally {
@@ -298,16 +374,11 @@ public final class RecordStore {
         if (type == null) {
             throw new ProtoException(ProtoException.INVALID_ARGUMENT, "unknown record type " + name);
         }
-        Predicate<Message> visit = message -> {
+        Predicate<Message> admit = message -> {
             if (Thread.currentThread().isInterrupted() || io.grpc.Context.current().isCancelled()) {
                 throw new ProtoException(ProtoException.CANCELLED, "record scan cancelled");
             }
-            T row = rowClass.cast(message);
-            if (!matches.test(row)) {
-                return false;
-            }
-            collect.accept(row);
-            return true;
+            return matches.test(rowClass.cast(message));
         };
         if (localIndex != null) {
             gate.readLock().lock();
@@ -316,21 +387,59 @@ public final class RecordStore {
             requireReadable();
             if (localIndex != null && type.durability() != Durability.DURABILITY_MEMORY) {
                 try {
-                    return localIndex.scan(type, current -> {
-                        if (!visit.test(current.row)) {
+                    // One page is one pinned reader at one store time (D5): a row whose
+                    // soft deletion is past its deadline then is not in it. A later page
+                    // pins a new reader at a later time, so a row that expires between
+                    // pages is left out of the later ones; nothing already returned is
+                    // taken back.
+                    long now = type.hasDeletionGrace() ? clock() : 0;
+                    Map<String, Long> hidden = new HashMap<>();
+                    long[] latest = new long[1];
+                    long n = localIndex.scan(type, current -> {
+                        if (!admit.test(current.row)) {
                             return false;
                         }
+                        long deadline = type.deletionDeadline(current.row, current.deletedAtMs);
+                        if (deadline > 0 && now >= deadline) {
+                            hidden.put(EntryId.mapKey(type.keyOf(current.row)), current.revision);
+                            latest[0] = Math.max(latest[0], deadline);
+                            return false;
+                        }
+                        collect.accept(rowClass.cast(current.row));
                         if (cursor != null) {
                             cursor.accumulateAndGet(current.revision, Math::max);
                         }
                         return true;
                     });
+                    if (!hidden.isEmpty()) {
+                        // trace: unrelated: a scan carries no request's trace_id to the store
+                        holdTime(latest[0], "");
+                        // Every write that took its ticket before the floor was acked is applied
+                        // now, and every later one reads a time at or past the deadline. One
+                        // decided before the deadline (an undelete) may have changed a row this
+                        // page hid; answering the page would hide a row that is back. The
+                        // collector has seen the page's rows; they go with the refusal.
+                        for (Map.Entry<String, Long> h : hidden.entrySet()) {
+                            Stored row = localIndex.get(type, h.getKey());
+                            if (row != null && row.revision != h.getValue()) {
+                                throw new ProtoException(ProtoException.UNAVAILABLE,
+                                        "a row changed while this scan hid it as expired; retry");
+                            }
+                        }
+                    }
+                    return n;
                 } catch (java.io.UncheckedIOException failure) {
                     inSync = false;
                     throw new ProtoException(ProtoException.UNAVAILABLE, "local index scan failed", failure);
                 }
             }
-            return map(type).values().stream().filter(visit).count();
+            return map(type).values().stream().filter(message -> {
+                if (!admit.test(message)) {
+                    return false;
+                }
+                collect.accept(rowClass.cast(message));
+                return true;
+            }).count();
         } catch (ProtoException failure) {
             throw failure;
         } catch (RuntimeException failure) {
@@ -472,7 +581,11 @@ public final class RecordStore {
             }
             nextTicket = 0;
             turn = 0;
+            // The journal's clock floor, which the store's time starts at (D5).
+            appendedClockFloor = r.clockFloor;
+            ackedClockFloor = r.clockFloor;
         }
+        startClock(r.clockFloor);
         meta.set(APPLIED_SEQ, r.lastSeq);
         // Keep the derived snapshot marker out of the durable high-water
         // calculation. Replaying the same journal must yield the same marker.
@@ -492,6 +605,7 @@ public final class RecordStore {
         final boolean fresh;
         long lastSeq;
         long maxRevision;
+        long clockFloor;
         long appliedOps;
         boolean inSnapshot = true;
         boolean resync;
@@ -573,7 +687,14 @@ public final class RecordStore {
 
         private void noteRevisions(RedoReplayEntry e) {
             for (RedoChange c : e.getChangesList()) {
-                maxRevision = Math.max(maxRevision, c.getRevision());
+                note(c);
+            }
+        }
+
+        private void note(RedoChange c) {
+            maxRevision = Math.max(maxRevision, c.getRevision());
+            if (CLOCK_FLOOR_TYPE.equals(c.getRecordType())) {
+                clockFloor = Math.max(clockFloor, c.getDeletedAtMs());
             }
         }
 
@@ -581,7 +702,7 @@ public final class RecordStore {
             boolean reset = false;
             List<ChangeFeed.Change> out = new ArrayList<>();
             for (RedoChange c : e.getChangesList()) {
-                maxRevision = Math.max(maxRevision, c.getRevision());
+                note(c);
                 RecordType t = types.byName(c.getRecordType());
                 if (t == null) {
                     // A type this build no longer holds: its rows stay in the log.
@@ -591,7 +712,11 @@ public final class RecordStore {
                 if (c.getOp() == RedoOp.REDO_OP_DELETE) {
                     Message old = map(t).remove(id.mapKey());
                     revisions.delete(revisionKey(id));
-                    if (old != null) {
+                    if (old != null && t.hasDeletionGrace() && t.isDeleted(old)) {
+                        // A soft deletion's stamp is not in the map, so whether its row
+                        // has expired is unknown: reset rather than hand its bytes on (D5).
+                        reset = true;
+                    } else if (old != null) {
                         out.add(new ChangeFeed.Change(t.fullName(), id.mapKey(), ChangeFeed.Kind.DELETE,
                                 t.namespaceOf(old), old.toByteArray(), c.getRevision()));
                     } else if (localIndex != null) {
@@ -611,7 +736,8 @@ public final class RecordStore {
                     revisions.set(revisionKey(id), c.getRevision());
                     out.add(new ChangeFeed.Change(t.fullName(), id.mapKey(),
                             old == null ? ChangeFeed.Kind.ADD : ChangeFeed.Kind.MODIFY,
-                            t.namespaceOf(row), c.getValue().toByteArray(), c.getRevision()));
+                            t.namespaceOf(row), c.getValue().toByteArray(), c.getRevision(),
+                            t.deletionDeadline(row, c.getDeletedAtMs())));
                 }
             }
             appliedOps++;
@@ -712,31 +838,21 @@ public final class RecordStore {
     /** Steps 2-5 of a write, with every entry it touches locked; its append carries the write's {@code traceId}. */
     private Query.RecordApplyResponse commit(List<WriteOp> ops, Durability owed, String traceId)
             throws ProtoException {
-        List<Message> stored = new ArrayList<>(ops.size());
-        long[] deletedAt = new long[ops.size()];
-        long transitionTime = 0;
-        for (int i = 0; i < ops.size(); i++) {
-            WriteOp op = ops.get(i);
-            Stored current = readRow(op.type, op.entry, op.expectedRevision != null);
-            Message row = current == null ? null : current.row;
-            check(op, row, i, ops.size());
-            checkUnchanged(op, current, i, ops.size());
-            stored.add(row);
-            // Only the local sequencer stamps a transition. Neither a caller's
-            // updated_at nor a retried flagged PUT can extend retention.
-            // Intended: on the remote redo path (localIndex == null) nothing is
-            // stamped, so nothing expires there; that path goes away with Redo.
-            // applyHere refuses an entry named twice, so `current` is this
-            // entry's row as it was before the whole Apply.
-            if (localIndex != null && op.type.durability() != Durability.DURABILITY_MEMORY
-                    && op.item != null && op.type.isDeleted(op.item)) {
-                if (current != null && op.type.isDeleted(row)) {
-                    deletedAt[i] = current.deletedAtMs;
-                } else {
-                    if (transitionTime == 0) transitionTime = clock();
-                    deletedAt[i] = transitionTime;
-                }
-            }
+        return commit(ops, owed, traceId, 0);
+    }
+
+    /**
+     * {@link #commit(List, Durability, String)}, answering only once the journal
+     * holds a clock floor of at least {@code holdTime} (0 for none): the time a
+     * decision this answer reveals was taken at (D5). With no ops it writes
+     * nothing else, and answers once every write that took its turn before it
+     * has been applied.
+     */
+    private Query.RecordApplyResponse commit(List<WriteOp> ops, Durability owed, String traceId, long holdTime)
+            throws ProtoException {
+        List<Stored> current = new ArrayList<>(ops.size());
+        for (WriteOp op : ops) {
+            current.add(readRow(op.type, op.entry, op.expectedRevision != null));
         }
 
         boolean logged = owed != Durability.DURABILITY_MEMORY;
@@ -746,14 +862,59 @@ public final class RecordStore {
         long ticket;
         long seq = 0;
         long firstRevision;
+        long floorAtTurn;
+        ProtoException expired = null;
+        long[] deletedAt = new long[ops.size()];
         CompletableFuture<Void> acked;
         List<RedoChange> redoChanges = new ArrayList<>(ops.size());
         synchronized (order) {
-            ticket = nextTicket++;
-            firstRevision = nextRevision;
-            nextRevision += ops.size();
+            long now = 0;
+            if (localIndex != null) {
+                // The write's time (D5), read in ticket order: a write that takes its turn
+                // after a read hid a row reads at least that read's time, so it cannot
+                // bring the row back. Only the local sequencer stamps or expires anything:
+                // on the remote redo path (localIndex == null) nothing is stamped, so
+                // nothing expires there; that path goes away with Redo.
+                now = clock();
+            }
             for (int i = 0; i < ops.size(); i++) {
                 WriteOp op = ops.get(i);
+                Stored row = current.get(i);
+                long deadline = row == null ? 0 : op.type.deletionDeadline(row.row, row.deletedAtMs);
+                // Another namespace's row answers as a live row would (check refuses it), so
+                // that caller learns nothing about its deletion: not from the answer, and not
+                // from a wait for or an append of the floor.
+                boolean foreign = row != null && !op.namespace.isEmpty()
+                        && !op.namespace.equals(op.type.namespaceOf(row.row));
+                if (localIndex != null && deadline > 0 && now >= deadline && !foreign) {
+                    // A hidden row takes no write before it is purged: no undelete and no
+                    // rewrite. Decided before the op's own condition, so no other answer
+                    // describes the hidden row. The refusal reveals the expiry, so it
+                    // waits for the floor.
+                    holdTime = Math.max(holdTime, deadline);
+                    if (expired == null) {
+                        expired = expiredRefusal(op, i, ops.size());
+                    }
+                    continue;
+                }
+                if (expired == null) {
+                    check(op, row == null ? null : row.row, i, ops.size());
+                    checkUnchanged(op, row, i, ops.size());
+                }
+                if (localIndex != null && op.type.durability() != Durability.DURABILITY_MEMORY
+                            && op.item != null && op.type.isDeleted(op.item)) {
+                    // Neither a caller's updated_at nor a retried flagged PUT can extend
+                    // retention. applyHere refuses an entry named twice, so `row` is this
+                    // entry's row as it was before the whole Apply.
+                    deletedAt[i] = row != null && op.type.isDeleted(row.row) ? row.deletedAtMs : now;
+                }
+            }
+            List<WriteOp> writing = expired == null ? ops : List.of();
+            ticket = nextTicket++;
+            firstRevision = nextRevision;
+            nextRevision += writing.size();
+            for (int i = 0; i < writing.size(); i++) {
+                WriteOp op = writing.get(i);
                 RedoChange.Builder c = RedoChange.newBuilder()
                         .setRecordType(op.type.fullName())
                         .setKey(op.entry.key())
@@ -778,6 +939,21 @@ public final class RecordStore {
                         .setRevision(revisionFloor)
                         .build());
             }
+            // The clock floor rides on every local append that happens anyway, and is
+            // appended alone only for a decision that needs it. Every append before
+            // this turn's is acked by the time this one answers, so the journal then
+            // holds at least floorAtTurn.
+            if (localIndex != null && now > appendedClockFloor
+                    && (!toAppend.isEmpty() || holdTime > appendedClockFloor)) {
+                appendedClockFloor = now;
+                toAppend.add(RedoChange.newBuilder()
+                        .setRecordType(CLOCK_FLOOR_TYPE)
+                        .setKey(CLOCK_FLOOR_KEY)
+                        .setOp(RedoOp.REDO_OP_PUT)
+                        .setDeletedAtMs(now)
+                        .build());
+            }
+            floorAtTurn = appendedClockFloor;
             appended = !toAppend.isEmpty();
             if (appended) {
                 seq = nextSeq++;
@@ -813,6 +989,14 @@ public final class RecordStore {
                 throw new ProtoException(ProtoException.UNAVAILABLE, "an earlier write was refused and the store"
                         + " replays before it applies more; this write's outcome is decided by that replay");
             }
+            if (expired != null) {
+                // Nothing was written; the floor the refusal depends on is in the journal.
+                if (appended) {
+                    meta.set(APPLIED_SEQ, seq);
+                }
+                ackedClockFloor = Math.max(ackedClockFloor, floorAtTurn);
+                throw expired;
+            }
             if (localIndex != null && logged) {
                 try {
                     localIndex.stage(redoChanges);
@@ -830,17 +1014,19 @@ public final class RecordStore {
                 long revision = firstRevision + i;
                 String key = op.entry.mapKey();
                 if (op.kind == WriteOp.Kind.DELETE) {
-                    Message old = stored.get(i);
+                    Stored old = current.get(i);
                     map(op.type).delete(key);
                     revisions.delete(revisionKey(op.entry));
                     out.add(new ChangeFeed.Change(op.type.fullName(), key, ChangeFeed.Kind.DELETE,
-                            op.type.namespaceOf(old), old.toByteArray(), revision));
+                            op.type.namespaceOf(old.row), old.row.toByteArray(), revision,
+                            op.type.deletionDeadline(old.row, old.deletedAtMs)));
                 } else {
                     map(op.type).set(key, op.item);
                     revisions.set(revisionKey(op.entry), revision);
                     out.add(new ChangeFeed.Change(op.type.fullName(), key,
-                            stored.get(i) == null ? ChangeFeed.Kind.ADD : ChangeFeed.Kind.MODIFY,
-                            op.namespace, op.item.toByteArray(), revision));
+                            current.get(i) == null ? ChangeFeed.Kind.ADD : ChangeFeed.Kind.MODIFY,
+                            op.namespace, op.item.toByteArray(), revision,
+                            op.type.deletionDeadline(op.item, deletedAt[i])));
                 }
                 response.addResults(Query.RecordWriteResult.newBuilder()
                         .setRevision(revision)
@@ -849,20 +1035,106 @@ public final class RecordStore {
             if (appended) {
                 meta.set(APPLIED_SEQ, seq);
             }
-            meta.set(LAST_REVISION, firstRevision + ops.size() - 1);
-            changes.publish(new ChangeFeed.Committed(out));
+            ackedClockFloor = Math.max(ackedClockFloor, floorAtTurn);
+            if (!ops.isEmpty()) {
+                meta.set(LAST_REVISION, firstRevision + ops.size() - 1);
+                changes.publish(new ChangeFeed.Committed(out));
+            }
             return response.build();
         } catch (RuntimeException failure) {
-            // A missing ack or a partial apply requires replay before a later
-            // ticket can commit. Even a failed stream reset must retire this turn.
-            inSync = false;
-            redo.reset();
+            if (failure != expired) {
+                // A missing ack or a partial apply requires replay before a later
+                // ticket can commit. Even a failed stream reset must retire this turn.
+                inSync = false;
+                redo.reset();
+            }
             throw failure;
         } finally {
             endTurn(ticket);
             if (interrupted || ackFailure instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
+        }
+    }
+
+    /**
+     * Op {@code i}'s refusal on a row whose soft deletion has expired. It reads
+     * as absent wherever absent is an answer (Get answers NOT_FOUND); a PUT or
+     * InsertIfAbsent, which would otherwise create the row, is refused until the
+     * purge.
+     */
+    private static ProtoException expiredRefusal(WriteOp op, int i, int n) {
+        String at = n == 1 ? "" : "op " + i + ": ";
+        if (op.kind == WriteOp.Kind.PUT || op.kind == WriteOp.Kind.INSERT_IF_ABSENT) {
+            return new ProtoException(ProtoException.FAILED_PRECONDITION, at + op.entry
+                    + "'s deletion has expired; it takes no write until it is purged");
+        }
+        return new ProtoException(ProtoException.NOT_FOUND, at + op.entry + " not found");
+    }
+
+    /**
+     * Returns once the journal holds a clock floor of at least {@code deadline},
+     * so a row hidden at that time stays hidden across a restart (D5). It also
+     * means every write that took its ticket before that floor was acked has
+     * been applied, and every later write reads a time at or past the deadline
+     * (writes read the clock in ticket order). The caller holds the gate shared.
+     */
+    private void holdTime(long deadline, String traceId) throws ProtoException {
+        if (deadline <= ackedClockFloor) {
+            return;
+        }
+        if (!inSync || !isSequencer()) {
+            throw new ProtoException(ProtoException.UNAVAILABLE,
+                    "the record store is not in sync with its journal; retry");
+        }
+        commit(List.of(), Durability.DURABILITY_LOCAL, traceId, deadline);
+    }
+
+    /**
+     * {@link #holdTime} for the change feed, before a watch end or a history cut acts on
+     * {@code deadline}: those hide a row too, so the journal must keep the time they decided by.
+     * Throws when the floor is not known to be kept: this member cannot append it (not the
+     * sequencer, or not in sync), or the calling thread was interrupted while it waited. The feed
+     * then ends the watch without saying why.
+     *
+     * <p>The append runs on {@link #feedHolds}, not on the caller: the feed's caller is the watch
+     * runtime's drain thread, which the runtime interrupts when the last watcher leaves, and an
+     * interrupt during the local journal's write or force closes its channel (an interruptible
+     * channel), leaving the journal unusable and, once its pending marker is written, in need of
+     * recovery. An interrupted drain stops waiting; the append still completes. Holds queue on that
+     * one thread.
+     *
+     * <p>The caller must not hold the gate: the append takes it on {@link #feedHolds}, behind any
+     * replay queued for it, and that replay would wait for the caller. Such a call is refused.
+     */
+    private void holdExpiry(long deadline) {
+        if (deadline <= ackedClockFloor) {
+            return;
+        }
+        if (gate.getReadHoldCount() > 0 || gate.isWriteLockedByCurrentThread()) {
+            throw new IllegalStateException("the feed's floor wait was called holding the store's gate");
+        }
+        Future<?> held = feedHolds.submit(() -> {
+            if (localIndex != null) {
+                gate.readLock().lock();
+            }
+            try {
+                // trace: unrelated: a watch's feed carries no request's trace_id to the store
+                holdTime(deadline, "");
+            } finally {
+                if (localIndex != null) {
+                    gate.readLock().unlock();
+                }
+            }
+        });
+        try {
+            held.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ProtoException(ProtoException.CANCELLED, "watch closed while the journal's floor was appended");
+        } catch (ExecutionException e) {
+            throw e.getCause() instanceof RuntimeException r ? r
+                    : new ProtoException(ProtoException.INTERNAL, "the journal's floor append failed", e.getCause());
         }
     }
 
@@ -1057,9 +1329,20 @@ public final class RecordStore {
             if (row == null || (namespace != null && !namespace.isEmpty() && !namespace.equals(t.namespaceOf(row)))) {
                 throw new ProtoException(ProtoException.NOT_FOUND, id + " not found");
             }
-            // A deletion past its type's grace reads as absent, before any purge.
-            if (t.hasDeletionGrace() && current.deletedAtMs > 0 && t.isDeleted(row)
-                    && t.pastGrace(current.deletedAtMs, clock())) {
+            // A deletion past its type's grace reads as absent, before any purge, and
+            // only once the journal's clock floor keeps it so across a restart (D5).
+            // Unlike a page, a Get needs no recheck after holdTime: it holds the entry's
+            // lock from readRow to its answer, and a write holds that lock from before it
+            // takes its ticket until it is applied. So no write to this entry is ticketed
+            // and unapplied while the row is read (an undelete decided before the
+            // deadline has been applied by then), and none is ticketed before the answer;
+            // holdTime waits only on turns that do not touch this entry, so it cannot
+            // wait on this lock. The argument needs Get and every write to take their
+            // entry locks from one EntryLocks, in one JVM: the sequencer's (non-sequencer
+            // members forward both here).
+            long deadline = t.deletionDeadline(row, current.deletedAtMs);
+            if (deadline > 0 && clock() >= deadline) {
+                holdTime(deadline, traceId);
                 throw new ProtoException(ProtoException.NOT_FOUND, id + " not found");
             }
             return current;
@@ -1070,20 +1353,93 @@ public final class RecordStore {
         }
     }
 
+    // The store's time (D5). Guarded by clockLock.
+    private final Object clockLock = new Object();
     /** The highest time {@link #clock} has answered. */
-    private final AtomicLong clockFloor = new AtomicLong();
+    private long clockFloor;
+    /** Whether the store's time has a start: a replayed floor, or a first reading. */
+    private boolean clockStarted;
+    /** The monotonic time of the last reading. */
+    private long lastMono;
+    /**
+     * How far the store's time may still run ahead of the monotonic clock, in hundredths of a
+     * millisecond (so a small catch-up rate accrues between close readings): at most 100 × clockMaxForwardMs.
+     */
+    private long slack;
 
-    // The store's time for deletion stamps and expiry (D5): max(floor, now), and
-    // reading it raises the floor to that time. A clock stepped back cannot revive
-    // a hidden row or shorten a new stamp's grace, and a stamp taken during a
-    // forward jump holds the floor at least that high. The floor is in memory
-    // only, for this store's lifetime; the journal-backed floor is later #89 work.
+    /**
+     * The store's time for deletion stamps, expiry and the journal's clock floor
+     * (D5): max(floor, now), with a forward jump of now bounded as below, and
+     * reading it raises the floor to that time. A clock
+     * stepped back cannot revive a hidden row or shorten a new stamp's grace, and
+     * a stamp taken during a forward jump holds the floor at least that high.
+     *
+     * <p>One forward jump moves it only so far. Between two readings the store's
+     * time may advance by the monotonic time between them plus a slack, which a
+     * jump spends. Real time refills the slack at {@link #clockCatchUpPercent} of
+     * the monotonic time, up to {@link #clockMaxForwardMs}, and a start has none.
+     * So a wildly future wall clock moves the floor (and every later stamp) at
+     * most that bound past real time at once, and then lets it run at most that
+     * percentage faster than real time while it lasts; once the clock is
+     * corrected, real time overtakes the floor. A restart begins at the journal's
+     * floor, so a store restarted after a downtime runs behind the wall clock and
+     * catches up at that same rate: it expires late meanwhile, and a grace runs
+     * at most that percentage short. Restarts add no slack, however often a store
+     * restarts. Downtime and a jump look the same without an outside reference,
+     * so the rate trades one against the other. A new journal has no floor, so
+     * its first reading is believed. The monotonic clock does not count a
+     * suspended host, so a jump after a suspend is caught up the same way.
+     */
     private long clock() {
         long now = nowMs.getAsLong();
         if (now <= 0) {
             throw new ProtoException(ProtoException.UNAVAILABLE, "invalid store deletion clock");
         }
-        return clockFloor.accumulateAndGet(now, Math::max);
+        synchronized (clockLock) {
+            long mono = monoMs.getAsLong();
+            if (!clockStarted) {
+                startAt(now, mono);
+                return clockFloor;
+            }
+            long elapsed = Math.max(0, mono - lastMono);
+            lastMono = mono;
+            slack = Math.min(100 * clockMaxForwardMs, slack + elapsed * clockCatchUpPercent);
+            long time = Math.min(now, clockFloor + elapsed + slack / 100);
+            if (time > clockFloor) {
+                slack -= 100 * Math.max(0, time - clockFloor - elapsed);
+                clockFloor = time;
+            }
+            return clockFloor;
+        }
+    }
+
+    /**
+     * Starts the store's time at the journal's clock floor after a replay (none: 0),
+     * or raises it to that floor when it has already started: a replay in the same
+     * process keeps the time this store has kept, and a reading taken before the
+     * first replay never holds it below the floor. No path reads the time before a
+     * local journal's first replay today (every read, write and watch waits for the
+     * store to be readable). Such a reading would still start the time at the wall
+     * clock, unbounded, so a reader added before the first replay must not call
+     * clock().
+     */
+    private void startClock(long journalFloor) {
+        synchronized (clockLock) {
+            if (clockStarted) {
+                clockFloor = Math.max(clockFloor, journalFloor);
+            } else if (journalFloor > 0) {
+                startAt(journalFloor, monoMs.getAsLong());
+            }
+        }
+    }
+
+    // No slack at a start: only real time in this process refills it, so restarts
+    // add nothing, however often a store restarts.
+    private void startAt(long time, long mono) {
+        clockStarted = true;
+        clockFloor = Math.max(clockFloor, time);
+        lastMono = mono;
+        slack = 0;
     }
 
     // -----------------------------------------------------------------------
@@ -1247,6 +1603,8 @@ public final class RecordStore {
             // The member is already down, and took both with it.
         }
         feed.endAll("the record store is shutting down");
+        // Not shutdownNow: an interrupt would close the journal's channel mid-append.
+        feedHolds.shutdown();
         try {
             if (localIndex != null) {
                 gate.writeLock().lock();

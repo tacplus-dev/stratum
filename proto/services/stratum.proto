@@ -73,6 +73,22 @@ message Config {
   // (UNAVAILABLE) and not applied. Default: 10000. Min: 100.
   int32 write_ack_timeout_ms = 9 [(spec.default_int) = 10000, (spec.assert_ge) = 100];
 
+  // store_clock_max_forward_ms bounds how far one forward jump of the wall
+  // clock moves the store's time at once. The store's time stamps soft
+  // deletions and decides when they expire (stratum#89, decision D5). Keep it
+  // well below the shortest deletion grace: a jump can expire rows that much
+  // early. Default: 3600000 (one hour). Min: 1000.
+  int32 store_clock_max_forward_ms = 12 [(spec.default_int) = 3600000, (spec.assert_ge) = 1000];
+
+  // store_clock_catch_up_percent is how much faster than real time the store's
+  // time may run once a jump has spent store_clock_max_forward_ms, and so how
+  // fast a restarted store, which starts at its journalled floor, catches up
+  // with the wall clock. A wildly future clock that lasts W moves the store's
+  // time at most the bound plus this percentage of W ahead; a lag L is made up
+  // in L divided by it, expiring late meanwhile, with each grace running at
+  // most this percentage short. Default: 5. Min: 1. Max: 100.
+  int32 store_clock_catch_up_percent = 13 [(spec.default_int) = 5, (spec.assert_ge) = 1, (spec.assert_le) = 100];
+
   // Reserved for the single-member local journal. Leave unset until the
   // serving Stratum supports selecting this backend at startup.
   LocalJournal local_journal = 11;

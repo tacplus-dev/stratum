@@ -667,17 +667,17 @@ public final class RecordMapImplGenerator {
             // publisher refuses.
             w.println("        long generation = store.feed().generation();");
             w.println("        java.util.List<" + fqn + "> snapshot = new ArrayList<>();");
-            w.println("        long revision = store.watchRevision(req.getFromRevision(),");
+            w.println("        long revision = store.watchRevision(\"" + e.fullName() + "\", req.getFromRevision(),");
             w.println("                () -> store.scanSnapshot(\"" + e.fullName() + "\", " + fqn + ".class, snapshot));");
             w.println("        return new " + COLLECTION_RUNTIME + ".WatchSource<>(");
             w.println("                \"recordchanges." + e.fullName() + "@\" + generation, snapshot.iterator(), revision,");
-            w.println("                () -> changes(store.feed().watch(\"" + e.fullName() + "\", null, generation), c -> {");
+            w.println("                () -> changes(store.feed().watch(\"" + e.fullName() + "\", null, generation, req.getFromRevision()), c -> {");
         } else {
             w.println("        // \"\" is a fleet-wide (/system) caller's: every namespace.");
             w.println("        String ns = req." + nsGetter + "();");
             w.println("        long generation = store.feed().generation();");
             w.println("        java.util.List<" + fqn + "> snapshot = new ArrayList<>();");
-            w.println("        long revision = store.watchRevision(req.getFromRevision(), () -> {");
+            w.println("        long revision = store.watchRevision(\"" + e.fullName() + "\", req.getFromRevision(), () -> {");
             w.println("            long cursor = store.feed().lastRevision(\"" + e.fullName() + "\");");
             w.println("            store.scan(\"" + e.fullName() + "\", " + fqn + ".class,");
             w.println("                    ev -> ns.isEmpty() || ns.equals(ev." + nsGetter + "()), snapshot::add);");
@@ -685,7 +685,7 @@ public final class RecordMapImplGenerator {
             w.println("        });");
             w.println("        return new " + COLLECTION_RUNTIME + ".WatchSource<>(");
             w.println("                \"recordchanges." + e.fullName() + "@\" + generation + \"/\" + ns, snapshot.iterator(), revision,");
-            w.println("                () -> changes(store.feed().watch(\"" + e.fullName() + "\", ns.isEmpty() ? null : ns, generation), c -> {");
+            w.println("                () -> changes(store.feed().watch(\"" + e.fullName() + "\", ns.isEmpty() ? null : ns, generation, req.getFromRevision()), c -> {");
         }
         w.println("                    try {");
         w.println("                        return " + msgs + "." + t + "WatchChange.newBuilder()");
