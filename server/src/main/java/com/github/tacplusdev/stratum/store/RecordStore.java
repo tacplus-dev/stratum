@@ -956,6 +956,79 @@ public final class RecordStore {
         }
     }
 
+    /**
+     * Purges every soft deletion past its type's grace (stratum#89): removes the row for good, through the write
+     * path, so the purge is one journal line acked by W members like any write, applied to the maps only then,
+     * and kept by every later replay and every reign's baseline. The grace runs from the deletion's stamp (the
+     * store's time at the row's first flagged write), and a row is purged only once the store's time (D5) has
+     * reached its deadline: the same rule that hides it, never the wall clock.
+     *
+     * <p>Only stamped rows are read (every soft deletion has a stamp, {@value #DELETED_AT_MAP}). A purge hides
+     * its row like any hiding answer, so before any purge the sweep holds the journal's clock floor at its
+     * latest deadline and publishes it to {@value #META_MAP} ({@link #holdUpTo}): another member, whatever its
+     * own clock says, then finds the purge's change expired and never hands the row's bytes on. Each row is its
+     * own conditional delete ({@link WriteOp#purge}), decided again under the entry's lock, at the write's own
+     * time in ticket order, against the row and revision this sweep read, so a row that changed since (an
+     * undelete decided before its deadline) is kept. Only a row in the maps is a candidate, and the maps hold
+     * only acked writes.
+     *
+     * <p>Runs on the sequencer while it is in sync with a journal, and only if some type has a grace; otherwise
+     * it does nothing. Throws UNAVAILABLE when the floor cannot be held or published (nothing is purged) or a
+     * purge is not acked (the store then replays, which decides that purge); the next sweep goes on.
+     *
+     * @return how many rows it purged
+     */
+    public int purgeExpired() throws ProtoException {
+        if (!localJournal || !isSequencer() || !inSync()
+                || types.all().stream().noneMatch(RecordType::hasDeletionGrace)) {
+            return 0;
+        }
+        record Candidate(RecordType type, String mapKey, long deadline) { }
+        List<Candidate> expired = new ArrayList<>();
+        long now = 0;
+        long latest = 0;
+        for (Map.Entry<String, Long> e : stamps.entrySet()) {
+            int cut = e.getKey().indexOf('\u0000');
+            RecordType type = cut < 0 ? null : types.byName(e.getKey().substring(0, cut));
+            long deadline = type == null ? 0 : type.stampDeadline(e.getValue());
+            if (deadline == 0) {
+                continue;
+            }
+            if (now == 0) {
+                now = clock();
+            }
+            if (now >= deadline) {
+                expired.add(new Candidate(type, e.getKey().substring(cut + 1), deadline));
+                latest = Math.max(latest, deadline);
+            }
+        }
+        if (expired.isEmpty()) {
+            return 0;
+        }
+        // trace: unrelated: the sequencer's purge sweep is background work no request causes
+        long covered = holdUpTo(latest, "");
+        int purged = 0;
+        for (Candidate c : expired) {
+            Message row = map(c.type()).get(c.mapKey());
+            if (c.deadline() > covered || row == null) {
+                continue;
+            }
+            Long revision = revisions.get(c.type().fullName() + '\u0000' + c.mapKey());
+            try {
+                // trace: unrelated: the sequencer's purge sweep is background work no request causes
+                applyHere(List.of(WriteOp.purge(c.type(), c.type().keyOf(row), revision == null ? 0 : revision)),
+                        c.type().durability(), "");
+                purged++;
+            } catch (ProtoException refused) {
+                if (refused.getCode() != ProtoException.ABORTED) {
+                    throw refused;
+                }
+                // The row changed after this sweep read it: it is kept, and a later sweep looks again.
+            }
+        }
+        return purged;
+    }
+
     private static Durability higher(Durability a, Durability b) {
         if (b == null || b == Durability.UNRECOGNIZED) {
             return a;
@@ -1017,6 +1090,18 @@ public final class RecordStore {
                 // from a wait for or an append of the floor.
                 boolean foreign = row != null && !op.namespace.isEmpty()
                         && !op.namespace.equals(op.type.namespaceOf(row.row));
+                if (op.purge) {
+                    // Decided here, against the row as it stands under the entry's lock and at this write's
+                    // time in ticket order (D5): the sweep's reads were not one atomic state, and an undelete
+                    // decided before the deadline may have been applied since. Once its line is acked the journal
+                    // holds a clock floor at or past `now` (on that line or an earlier one), so it never holds
+                    // the purge without the deadline.
+                    if (row == null || row.revision != op.expectedRevision || deadline == 0 || now < deadline) {
+                        throw new ProtoException(ProtoException.ABORTED,
+                                op.entry + " is no longer the soft deletion past its deadline the purge found");
+                    }
+                    continue;
+                }
                 if (localJournal && deadline > 0 && now >= deadline && !foreign) {
                     // A hidden row takes no write before it is purged: no undelete and no
                     // rewrite. Decided before the op's own condition, so no other answer
@@ -1150,6 +1235,8 @@ public final class RecordStore {
                     map(op.type).delete(key);
                     revisions.delete(revisionKey(op.entry));
                     stamps.delete(revisionKey(op.entry));
+                    // A purge's change carries the expired row's deadline, which its time has reached, so the
+                    // feed never hands the row's bytes on: a watch that reaches it relists, without the row.
                     out.add(new ChangeFeed.Change(op.type.fullName(), key, ChangeFeed.Kind.DELETE,
                             op.type.namespaceOf(old.row), old.row.toByteArray(), revision,
                             op.type.deletionDeadline(old.row, old.deletedAtMs)));

@@ -1278,6 +1278,251 @@ class RecordStoreTest {
     }
 
     /**
+     * Purge (stratum#89): a soft deletion is removed for good once the store's time reaches its stamp plus its
+     * grace, and not a millisecond before. Undelete after the purge is NOT_FOUND, and the key is free again.
+     * The purge is journalled: a restart with the wall clock behind the deadline does not bring the row back.
+     */
+    @Test
+    @Timeout(60)
+    void aPurgeRemovesADeletionPastItsGraceForGood(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var s = clocked(types, volume, now);
+        long a = put(s, type, cert("a", 1));
+        now.set(1200);
+        put(s, type, cert("b", 1));
+        put(s, type, cert("live", 0));
+        var key = type.keyOf(cert("a", 1));
+        var local = type.durability();
+
+        now.set(1499);
+        assertEquals(0, s.purgeExpired(), "inside the grace nothing is purged");
+        assertEquals(3, rows(s).size());
+
+        now.set(1500);
+        assertEquals(1, s.purgeExpired(), "the deadline is the deletion's stamp plus its grace");
+        assertEquals(java.util.Set.of(cert("b", 1), cert("live", 0)), new java.util.HashSet<>(rows(s).values()));
+        assertEquals(0, s.revision(TYPE, key), "its revision goes with it");
+        assertEquals(0, s.purgeExpired(), "b's deadline is 1700");
+        assertEquals(ProtoException.NOT_FOUND,
+                code(() -> s.write(WriteOp.replaceIfRevision(type, cert("a", 0), a, local), "")), "no undelete");
+        assertEquals(ProtoException.NOT_FOUND,
+                code(() -> s.write(WriteOp.replaceIfPresent(type, cert("a", 0), local), "")), "no undelete");
+        assertEquals(ProtoException.NOT_FOUND, code(() -> s.write(WriteOp.delete(type, key, NS, local), "")));
+        assertEquals(ProtoException.NOT_FOUND, code(() -> s.get(TYPE, key, NS, "")));
+        restart();
+
+        now.set(1200);
+        var next = clocked(types, volume, now);
+        assertNull(rows(next).get(EntryId.mapKey(key)), "the purge is journalled: a replay keeps it");
+        assertEquals(ProtoException.NOT_FOUND, code(() -> next.get(TYPE, key, NS, "")));
+        long fresh = put(next, type, cert("a", 0));
+        assertTrue(fresh > a);
+        assertEquals(0, next.get(TYPE, key, NS, "").deletedAtMs, "the key is free: a new row");
+        put(next, type, cert("c", 1));
+        assertEquals(1500, next.get(TYPE, type.keyOf(cert("c", 1)), NS, "").deletedAtMs,
+                "the purge sweep's lines kept the store's time at 1500, so no grace starts earlier");
+    }
+
+    /**
+     * A purge decides by the store's time (D5), never by the wall clock: a wall clock far ahead moves the
+     * store's time only within its bound, so nothing is purged early; and after a restart with the wall clock
+     * behind the deadline, the journal's floor (which the Get that hid the row left there) lets it go ahead.
+     */
+    @Test
+    @Timeout(60)
+    void aPurgeUsesTheStoresTimeNotTheWallClock(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var mono = new java.util.concurrent.atomic.AtomicLong(0);
+        var s = clocked(types, volume, now::get, mono, Duration.ofMillis(100), 5);
+        put(s, type, cert("a", 1));
+        var key = type.keyOf(cert("a", 1));
+        now.set(1_000_000);
+        assertEquals(0, s.purgeExpired(), "a jump of the wall clock is not the store's time");
+        assertEquals(1000, s.get(TYPE, key, NS, "").deletedAtMs, "inside its grace by the store's time");
+
+        // 500 ms of real time, plus 5 % of it: the store's time is 1525.
+        mono.set(500);
+        assertEquals(ProtoException.NOT_FOUND, code(() -> s.get(TYPE, key, NS, "")), "hidden, and journalled");
+        restart();
+
+        now.set(1200);
+        mono.set(0);
+        var next = clocked(types, volume, now::get, mono, Duration.ofMillis(100), 5);
+        assertEquals(1, next.purgeExpired(), "the journal's floor holds the store's time past the deadline");
+        assertNull(rows(next).get(EntryId.mapKey(key)));
+    }
+
+    /**
+     * The purge counterpart of the Get race: an undelete decided at 1499 waits on the journal while a sweep at
+     * 1500 still reads the row flagged and expired. Holding the floor at the deadline waits for the undelete's
+     * turn, and the purge decides under the entry's lock against the row as it then stands, so the undeleted
+     * row is kept: a purge never acts on a row whose change is not yet acked.
+     */
+    @Test
+    @Timeout(30)
+    void aPurgeKeepsARowUndeletedBeforeItsDeadline(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var pause = new java.util.concurrent.atomic.AtomicBoolean();
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var s = clocked(types, volume, (dir, tail) -> {
+            if (pause.getAndSet(false)) {
+                entered.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+        }, now, now);
+        put(s, type, cert("a", 1));
+        var key = type.keyOf(cert("a", 1));
+
+        ExecutorService writer = Executors.newSingleThreadExecutor();
+        var sweeper = new java.util.concurrent.atomic.AtomicReference<Thread>();
+        ExecutorService sweeps = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "purge");
+            sweeper.set(t);
+            return t;
+        });
+        try {
+            now.set(1499);
+            pause.set(true);
+            Future<Long> undelete = writer.submit(() -> put(s, type, cert("a", 0)));
+            assertTrue(entered.await(10, TimeUnit.SECONDS));
+            now.set(1500);
+            Future<Integer> purge = sweeps.submit(s::purgeExpired);
+            // Parked behind the undelete, which holds the ticket lock while its line waits: no other thread
+            // holds the gate or the clock's lock.
+            waitFor(() -> purge.isDone() || parkedInStore(sweeper.get()));
+            assertFalse(purge.isDone(), "the purge must wait for the undelete");
+            release.countDown();
+            long revision = undelete.get(10, TimeUnit.SECONDS);
+            assertEquals(0, purge.get(10, TimeUnit.SECONDS), "the undeleted row is kept");
+            RecordStore.Stored stored = s.get(TYPE, key, NS, "");
+            assertEquals(revision, stored.revision);
+            assertEquals(0, stored.deletedAtMs);
+        } finally {
+            release.countDown();
+            writer.shutdownNow();
+            sweeps.shutdownNow();
+        }
+    }
+
+    /**
+     * A purge is decided only by what the journal acked. A sweep behind an undelete whose append fails (its
+     * outcome unknown until the replay) is refused: holding the floor at the deadline needs an append behind
+     * the undelete's, and the journal refuses every append until the store replays. A purge whose own append
+     * fails purges nothing and leaves the store out of sync; the replay decides it, and the next sweep purges.
+     */
+    @Test
+    @Timeout(30)
+    void aPurgeIsDecidedOnlyByWhatTheJournalAcked(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var pause = new java.util.concurrent.atomic.AtomicBoolean();
+        var fail = new java.util.concurrent.atomic.AtomicBoolean();
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var s = clocked(types, volume, (dir, tail) -> {
+            if (pause.getAndSet(false)) {
+                entered.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+            if (fail.getAndSet(false)) {
+                throw new java.io.UncheckedIOException(new java.io.IOException("injected disk failure"));
+            }
+        }, now, now);
+        put(s, type, cert("a", 1));
+        var key = type.keyOf(cert("a", 1));
+
+        ExecutorService writer = Executors.newSingleThreadExecutor();
+        var sweeper = new java.util.concurrent.atomic.AtomicReference<Thread>();
+        ExecutorService sweeps = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "purge");
+            sweeper.set(t);
+            return t;
+        });
+        try {
+            now.set(1499);
+            pause.set(true);
+            fail.set(true);
+            Future<Long> undelete = writer.submit(() -> put(s, type, cert("a", 0)));
+            assertTrue(entered.await(10, TimeUnit.SECONDS));
+            now.set(1500);
+            Future<Integer> purge = sweeps.submit(s::purgeExpired);
+            waitFor(() -> purge.isDone() || parkedInStore(sweeper.get()));
+            release.countDown();
+            assertEquals(ProtoException.UNAVAILABLE, causeCode(undelete), "the undelete's outcome is unknown");
+            assertEquals(ProtoException.UNAVAILABLE, causeCode(purge), "the purge behind it is refused");
+            assertEquals(cert("a", 1), rows(s).get(EntryId.mapKey(key)), "nothing purged");
+        } finally {
+            release.countDown();
+            writer.shutdownNow();
+            sweeps.shutdownNow();
+        }
+        s.catchUp();
+        assertEquals(cert("a", 1), rows(s).get(EntryId.mapKey(key)), "the undelete never reached the journal");
+
+        // The floor at the deadline is acked (a Get hides the row), so the purge's own append is the one that fails.
+        assertEquals(ProtoException.NOT_FOUND, code(() -> s.get(TYPE, key, NS, "")));
+        fail.set(true);
+        assertEquals(ProtoException.UNAVAILABLE, code(s::purgeExpired));
+        assertFalse(s.inSync(), "an unacked purge sends the store to replay");
+        s.catchUp();
+        assertEquals(cert("a", 1), rows(s).get(EntryId.mapKey(key)), "the failed purge never reached the journal");
+        assertEquals(1, s.purgeExpired());
+        assertNull(rows(s).get(EntryId.mapKey(key)));
+    }
+
+    private static int causeCode(Future<?> f) throws InterruptedException, java.util.concurrent.TimeoutException {
+        try {
+            f.get(10, TimeUnit.SECONDS);
+        } catch (java.util.concurrent.ExecutionException e) {
+            return org.junit.jupiter.api.Assertions.assertInstanceOf(ProtoException.class, e.getCause()).getCode();
+        }
+        throw new AssertionError("expected a refusal");
+    }
+
+    /**
+     * A purge's change never hands the expired row's bytes to a watcher: a watch that received the soft
+     * deletion before its deadline ends at the purge (it relists, and the relist no longer holds the row).
+     */
+    @Test
+    @Timeout(30)
+    void aWatcherNeverReceivesAPurgedRowsBytes(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var s = clocked(types, volume, now);
+        Iterator<ChangeFeed.Change> watch = s.feed().watch(TYPE, NS);
+        put(s, type, cert("a", 1));
+        assertEquals(1500, watch.next().deadlineMs, "the soft deletion, received before its deadline");
+
+        now.set(1500);
+        assertEquals(1, s.purgeExpired());
+        var ended = assertThrows(io.grpc.StatusRuntimeException.class, watch::next, "the purge ends the watch");
+        assertEquals(io.grpc.Status.Code.UNAVAILABLE, ended.getStatus().getCode());
+        assertTrue(scanAll(s).isEmpty(), "the relist does not hold the row");
+    }
+
+    /**
      * Whether {@code t} is parked (waiting or blocked) with a {@link RecordStore} frame on its stack. Matched
      * by class, not by method name, so renaming a method cannot turn a race test into a timeout. It matches
      * any wait in the store, so each caller says why its reader has only the one wait there: in these tests

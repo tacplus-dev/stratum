@@ -42,9 +42,10 @@ public final class RecordType {
     }
 
     // Only an explicitly supplied retention interval enables expiry. Get, List, every
-    // write and the store's change feed honour it, but nothing purges an expired row
-    // yet and the generated watch runtime does not check its buffer again (#89,
-    // docs/DURABILITY.md), so the generated types must not pass one yet.
+    // write and the store's change feed honour it, and the sequencer purges a row past
+    // it (RecordStore.purgeExpired), but the generated watch runtime does not check its
+    // buffer again (tacplus#1303, docs/DURABILITY.md), so the generated types must not
+    // pass one yet.
     RecordType(String fullName, Durability durability, Parser<? extends Message> parser,
                Function<Message, RedoKey> keyOf, Function<Message, String> namespaceOf,
                Predicate<Message> deleted, Duration deletionGrace) {
@@ -84,6 +85,17 @@ public final class RecordType {
      */
     long deletionDeadline(Message row, long deletedAtMs) {
         if (deletionGraceMs == null || deletedAtMs <= 0 || !isDeleted(row)) {
+            return 0;
+        }
+        return stampDeadline(deletedAtMs);
+    }
+
+    /**
+     * {@link #deletionDeadline} of a row known to be flagged, from its stamp alone: 0 when it never expires (no
+     * grace, or no stamp).
+     */
+    long stampDeadline(long deletedAtMs) {
+        if (deletionGraceMs == null || deletedAtMs <= 0) {
             return 0;
         }
         return deletedAtMs > Long.MAX_VALUE - deletionGraceMs ? Long.MAX_VALUE : deletedAtMs + deletionGraceMs;
