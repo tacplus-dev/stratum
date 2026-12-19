@@ -123,7 +123,7 @@ class CompactedRevisionTest {
     }
 
     /** The generated record types, with letsencrypt.LetsEncryptCert held at MEMORY. */
-    private static final class MemoryCerts implements RecordTypes {
+    static final class MemoryCerts implements RecordTypes {
         private final StratumRecordTypes generated = new StratumRecordTypes();
         private final RecordType cert;
         private final List<RecordType> all = new ArrayList<>();

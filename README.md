@@ -2,7 +2,7 @@
 
 Stratum is the platform's record store: one per tenant, it holds that tenant's tacplus-declared records
 (`option (spec.record)`) in memory, serves the generated record plane over them (writes, Get, queries,
-Watch), and makes every write durable through the redo service before applying it. See [design.md](design.md),
+Watch), and makes every write durable in the journals its members keep, each on its own volume, before applying it. See [design.md](design.md),
 [RECORD_EVENT_ARCHITECTURE.md](RECORD_EVENT_ARCHITECTURE.md) and [docs/DURABILITY.md](docs/DURABILITY.md).
 
 It also holds the tenant's settings that `/system` services keep in memory only, and pushes them to their

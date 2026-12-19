@@ -4,10 +4,12 @@
 // spread across zones with zone-aware backups: availability, not durability)
 // and serves the generated record plane over them: the query plane, the write
 // surface (Put, InsertIfAbsent, ReplaceIfUnchanged, Delete, Apply), Get and
-// Watch<T>Changes. It holds no durable state. Durability is the redo service:
-// a write is applied only once the redo has acked it at the level its record
-// type declares, and every start replays the tenant from the redo. See
-// docs/DURABILITY.md and design.md.
+// Watch<T>Changes. Every row stays resident in memory and every read and query
+// is served from there. Durability is a journal on every member's own
+// persistent volume, written with tacplus's generated diskstore (AppendLog,
+// Snapshot): a write is applied only once its journal line is forced to disk on
+// local_journal.min_durable_copies members, and a start reconciles the members'
+// journals into memory (stratum#87). See docs/DURABILITY.md and design.md.
 //
 syntax = "proto3";
 
@@ -15,13 +17,13 @@ package stratum;
 
 import "sys/spec.proto";
 import "sys/healthreport.proto";
+import "sys/redo.proto";
 
 option (spec.service) = {tenant_owned: true};
 
-// Every write is appended to the redo service (the log is the database) before
-// it is applied, and every start replays the tenant from it: redolog.Redo, the
-// sys contract tacplus defines and the redo service hosts.
-option (spec.grpc_s2s_client) = {service: "redolog.Redo"};
+// Stratum reaches no redo service (stratum#87): its log is the members' journals
+// above, so it declares no s2s client of redolog.Redo. The journal's lines carry
+// the sys redolog messages (RedoAppend, RedoChange) as their content.
 option (spec.int_const) = {name: "DEFAULT_PORT", value: 8443};
 
 // Stratum used to declare s2s clients against agentsensor.TimedbQuery and
@@ -68,9 +70,11 @@ message Config {
   // hazelcast_memory_mb is the Hazelcast cluster memory limit in MB. Default: 2048.
   int32 hazelcast_memory_mb = 1 [(spec.default_int) = 2048, (spec.assert_ge) = 256];
 
-  // write_ack_timeout_ms bounds how long a write waits for the redo service's
-  // ack at the level it is owed. A write not acked in time is refused
-  // (UNAVAILABLE) and not applied. Default: 10000. Min: 100.
+  // write_ack_timeout_ms bounds how long a write waits for W members to hold
+  // it, each journal call between members (a reign's included), and a write
+  // forwarded to the sequencer (it waits twice this). It does not bound the
+  // sequencer's own force, which runs in the write path: a hung disk on the
+  // sequencer holds its writes and reigns. Default: 10000. Min: 100.
   int32 write_ack_timeout_ms = 9 [(spec.default_int) = 10000, (spec.assert_ge) = 100];
 
   // store_clock_max_forward_ms bounds how far one forward jump of the wall
@@ -89,8 +93,9 @@ message Config {
   // most this percentage short. Default: 5. Min: 1. Max: 100.
   int32 store_clock_catch_up_percent = 13 [(spec.default_int) = 5, (spec.assert_ge) = 1, (spec.assert_le) = 100];
 
-  // Reserved for the single-member local journal. Leave unset until the
-  // serving Stratum supports selecting this backend at startup.
+  // local_journal is where this tenant's journal lives. Required: a Stratum
+  // without it refuses to start, since it has nowhere to make a write durable.
+  // Applies at the next start.
   LocalJournal local_journal = 11;
 
   // Field 10, seed_members, moved to this tenant's StratumTenantConfig
@@ -104,12 +109,60 @@ message Config {
       "active_session_idle_seconds", "warm_window_seconds";
 }
 
-// All three settings are required for an opt-in. The absolute directory
-// must already exist on the tenant's own persistent volume.
+// LocalJournal: disk_dir, max_line_bytes and max_checkpoint_bytes are required.
+// Every member of the tenant journals every logged write to its own volume
+// (one claim per member, e.g. a StatefulSet volumeClaimTemplate, attached to one
+// pod at a time).
+//
+// disk_dir: an absolute directory that already exists, the mount point of this
+// member's own persistent volume, the same path in every pod. Stratum keeps
+// stratum.tenant (the tenant the volume belongs to), stratum.lock,
+// stratum.promise, stratum.baseline and the current tail there.
+// max_line_bytes: the largest journal line; a write whose line would be larger
+// is refused before it is sequenced.
+// max_checkpoint_bytes: validated, not used by this build (a baseline has no
+// cap; see docs/DURABILITY.md).
+// min_durable_copies: how many members must hold a write on disk before it is
+// acked; below that the write is refused, never degraded. Default 2.
 message LocalJournal {
   string disk_dir = 1;
   int32 max_line_bytes = 2 [(spec.assert_ge) = 1];
   int32 max_checkpoint_bytes = 3 [(spec.assert_ge) = 1];
+  int32 min_durable_copies = 4 [(spec.default_int) = 2, (spec.assert_ge) = 1];
+}
+
+// The on-disk forms of a member's journal (stratum#87; docs/DURABILITY.md),
+// written and read only through the generated JSON helpers.
+
+// JournalTenant is stratum.tenant: the tenant the volume belongs to.
+message JournalTenant {
+  string tenant = 1;
+}
+
+// JournalPromise is stratum.promise: the highest reign (epoch) this journal has
+// promised; it refuses lines and baselines of a lower one.
+message JournalPromise {
+  uint64 epoch = 1;
+}
+
+// JournalBaseline is stratum.baseline: the tenant's whole logged state at seq,
+// written at the start of reign epoch. changes holds one PUT per live row
+// (and the store's floor entries), each with its revision and deletion stamp.
+// The element bound is above what fits: a baseline is one file read into one
+// array (under 2 GiB), and every change takes more than 21 bytes of it.
+message JournalBaseline {
+  uint64 epoch = 1;
+  uint64 seq = 2;
+  repeated redolog.RedoChange changes = 3 [(spec.assert_max_size) = 100000000];
+}
+
+// JournalLine is one line of the tail after a baseline: one Apply at its seq,
+// in the reign epoch, and the CRC-32C of append's protobuf bytes. The tail's
+// first line is a header: epoch set, no append.
+message JournalLine {
+  uint64 epoch = 1;
+  redolog.RedoAppend append = 2;
+  uint32 crc32c = 3;
 }
 
 // ============================================================================

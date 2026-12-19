@@ -6,7 +6,7 @@ import com.github.tacplusdev.stratum.model.s2sm.ServiceManager;
 
 /**
  * Entry point for the stratum service: a tenant's in-memory record store,
- * made durable by the redo service (see design.md).
+ * made durable by its members' journals, each on its own volume (see design.md).
  */
 public class Main {
 

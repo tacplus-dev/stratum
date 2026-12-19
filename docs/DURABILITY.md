@@ -1,24 +1,58 @@
 # Stratum durability contract
 
-Decision: tacplus-dev/roadmap `decisions/stratum-per-tenant-2026-10-25.md`. Issue: stratum#2.
+Decisions: tacplus-dev/roadmap `decisions/stratum-per-tenant-2026-10-25.md` (per tenant, in memory, stratum#2),
+amended by the owner on 2026-12-18 (stratum#87): there is no redo service any more. Each tenant's Stratum runs
+three members, every member writes, and each member journals to its own durable claim through the disk
+persistence tacplus generates (the Java diskstore). Everything stays resident in Hazelcast and serves reads; the
+journal is for durability and recovery only.
 
 ## What is durable, and where
 
-**The redo service is durability. Memory is availability.**
+**The members' journals are durability. Memory serves every read.**
 
-- A tenant's Stratum holds its rows in memory only: one Hazelcast `IMap` per record type, each
-  entry's revision in `stratum.revisions`, and the store's place in the log in `stratum.meta`
-  (`server/src/main/java/com/github/tacplusdev/stratum/store/RecordStore.java`). Nothing is written to
-  disk. There are no volumes, no member roles, no checkpoint, no disk index and no idle eviction.
-- Every write that is owed LOCAL or REMOTE is appended to the redo service and acked there **before**
-  it is applied in memory. The log is the database: every start rebuilds memory from it.
-- The redo service is a `/system` service. Stratum reaches it through the generated client for
-  `redolog.Redo`, as a tenant to `/system` call routed by no field: S2S never crosses tenants
-  (`store/GrpcRedoLog.java`, tacplus-dev/tacplus#258). The tenant a write belongs to is never a request
-  field: the redo reads it off Stratum's identity, and keeps one log per tenant. The contract is
-  `sys/redo.proto` (generated into `model/target/generated-sources/model/proto/sys/redo.proto`).
-- The redo log is one sequence per tenant. An append is refused unless its seq is exactly one more than
-  the last seq the log holds. Replay is therefore exact.
+- A tenant's Stratum holds every row in memory: one Hazelcast `IMap` per record type, each entry's revision
+  in `stratum.revisions`, each soft-deleted entry's deletion stamp in `stratum.deleted-at`, and the store's
+  place in the log in `stratum.meta` (`server/src/main/java/com/github/tacplusdev/stratum/store/RecordStore.java`).
+  Every row stays resident. Every read, query and Watch is served from memory. There is no eviction, no cold
+  row and no disk query path.
+- Every member keeps a full copy of the tenant's journal on its own volume (`store/MemberJournal.java`), and
+  every write owed LOCAL is on **W** members' disks (`local_journal.min_durable_copies`, default 2 of 3)
+  **before** it is applied in memory or answered (`store/ReplicatedJournal.java`). Below W the write is
+  refused, never degraded.
+- Every member journals every logged write, not only the partitions it owns or backs up: a write is one
+  line, kept all or nothing, whichever partitions its rows live in, and a member can rebuild the whole tenant
+  from its own disk.
+- A member's journal is a **baseline** (`stratum.baseline`: the tenant's whole logged state at a seq) and a
+  **tail** (`stratum.<epoch>.<seq>.log`: one line per Apply after it). Both are written only through the
+  generated diskstore: the baseline with `Snapshot.writeSnapshot` in strict mode (any failed `fsync` fails
+  it), each line with `AppendLog.append` (forced before it returns). Their content is the proto messages
+  `JournalBaseline` and `JournalLine` (`proto/services/stratum.proto`), as JSON through the generated helpers;
+  each line carries the CRC-32C of its operation. The sys `redolog` messages are only the journal's
+  operation format. Stratum declares no s2s client of `redolog.Redo` and reaches no redo service.
+- **Next generation, dormant.** The Lucene disk tier (`store/LocalRecordIndex.java`, built only over the
+  test-only `store/LocalRedoLog.java`) and the cold-row branches in `RecordStore` (every `localIndex != null`
+  branch) stay in the code, unwired. Eviction and tiering are the next generation's design (stratum#88).
+
+## Members and claims (what the operator provides)
+
+The operator renders all of this. Stratum refuses to start without the config, the mount and the tenant
+identity, and refuses a member count and W it cannot make safe.
+
+| Requirement | What | Checked by Stratum |
+|---|---|---|
+| Members | N members per tenant: a StatefulSet of 3 replicas, `seed_members` naming all of them by their pods' stable DNS names. N is the number of seed members. | N and W must satisfy 1 ≤ W ≤ N and 2(N − W + 1) > N (`ReplicatedJournal.requireSupported`): with 3 members, W is 1 or 2. Anything else refuses the start. A one-pod dev run (one loopback seed) needs `min_durable_copies: 1`. |
+| Config | `Config.local_journal` with `disk_dir`, `max_line_bytes` and `max_checkpoint_bytes` set (the sizes each `assert_ge 1`), and `min_durable_copies` (default 2). `Config` is deployment-wide, so `disk_dir` is the same path in every pod. | Absent: the start is refused. An unset size fails the generated validation. An empty or relative `disk_dir` refuses the start. |
+| Claim | One persistent claim **per member** (a `volumeClaimTemplate`), mounted read-write exactly at `disk_dir`, writable by Stratum's user: the release image runs as `nonroot` (uid 65532), so the pod sets `fsGroup: 65532`. The image has no such directory, so a pod whose volume is not mounted refuses to start. Stratum never creates the directory. | `disk_dir` must exist. |
+| Claims kept | Every member's claim is kept for the tenant's life (`persistentVolumeClaimRetentionPolicy` `Retain` on scale-down and delete, deleted only with the tenant). A lost claim is tolerated (below), but only W − 1 of them at a time. | A recreated, empty claim is re-based by the next reign; it never counts as holding the tenant (below). |
+| Tenant identity | Each claim bound to its tenant, never reused for another. | The first start stamps the volume (`stratum.tenant`, strict snapshot) before the member joins. A volume stamped for another tenant, or holding a journal but no stamp, refuses the start (`MemberJournal.bindTenant`). |
+| Single writer | Each claim attached to one pod at a time (ReadWriteOncePod, or ReadWriteOnce on a block volume). | A `FileLock` on `stratum.lock` and one open per JVM. Across nodes it relies on the storage's attachment. A stale member writing after it has been replaced is also refused by the promise (below). |
+| Latency | A write waits for the slowest of the W fastest members: the sequencer forces its own line, the others' lines are forced in parallel, one write at a time (no group commit). | Nothing. |
+| Readiness | `readinessProbe: grpc {port: 8444, service: stratum.Reign}` (below), `""` for the startup probe, TCP for liveness, `podManagementPolicy: Parallel`, and `publishNotReadyAddresses: true` on the headless service that serves the seed members' DNS names: no member is ready before the first reign, and genesis needs all N to find each other. | Nothing: a member that is not in sync reports NOT_SERVING. |
+| Size | Each claim holds the whole tenant: the baseline (every live row) and the tail since the last reign. | A full disk fails the append or the baseline: that member leaves the in-sync set (below). |
+
+`max_line_bytes` is enforced: a write whose journal line would be longer is refused (`INVALID_ARGUMENT`)
+before it takes a seq. `max_checkpoint_bytes` is validated and not used: a baseline has no cap other than the
+2 GiB a strict snapshot read allows.
 
 ## Durability levels
 
@@ -26,43 +60,109 @@ Declared per record type in the proto, as `(spec.record).durability`. Unset is L
 
 | Level | Acked when | Survives |
 |---|---|---|
-| `DURABILITY_MEMORY` | applied in memory on the members; **not appended** | a member loss (with backups); not a full restart |
-| `DURABILITY_LOCAL` (default) | the local redo has it on disk (a regional disk, replicated across two zones) | a full restart, a zone loss |
-| `DURABILITY_REMOTE` | the local redo and the second site have it | a region loss |
+| `DURABILITY_MEMORY` | applied in memory; **not journalled** | what Hazelcast's backups survive (one member's loss with one backup); lost at a full stop and with partitions lost to two members crashing at once |
+| `DURABILITY_LOCAL` (default) | its line is forced on W members' volumes | any member's crash or restart, a rolling restart, a full stop, and the loss of up to W − 1 claims |
+| `DURABILITY_REMOTE` | **refused** (`FAILED_PRECONDITION`) | not supported: the journal has no second site |
 
-- A write may ask for a higher level than its type declares, never a lower one. Asking lower is not an
-  error; the type's level wins.
-- An `Apply` over several entries is owed the highest level of its types and of what it asked for. It is
-  one append, kept by the log all or nothing.
-- The log is a prefix: waiting for REMOTE on one write makes every earlier write remote too.
+- A write may ask for a higher level than its type declares, never a lower one. An `Apply` over several
+  entries is owed the highest level of its types and of what it asked for; it is one journal line, kept all
+  or nothing.
+- **REMOTE** is refused before the write takes a seq or a revision. The store stays in sync.
 - The answer carries the level the write was acked at (`RecordWriteResult.durability`).
-- **REMOTE today:** the redo's second-site step (redo#1 step 2, waiting on tacplus-dev/tacplus#204) has
-  not landed. Until it does the redo refuses a REMOTE append with FAILED_PRECONDITION, and Stratum passes
-  that code through to the caller. Nothing is applied.
+
+## Reigns
+
+All writes run on the **sequencer**, the oldest Hazelcast member; any member forwards a write to it. The
+sequencer drives the log in **reigns**, each with an epoch (`ReplicatedJournal.replay`). A reign starts
+whenever the sequencer is out of sync: at a start, after any member joins or leaves, after a failed write, and
+when a present member outside the in-sync set answers again. The sequencer asks such members for their status
+off the write path (backoff 1 s doubling to 30 s), so a member that hangs without leaving the cluster never
+holds writes up.
+
+1. **Promise.** The sequencer asks every present member's journal where it is, then asks each to promise an
+   epoch above every promise it has seen. A journal promises durably (strict snapshot `stratum.promise`) and
+   answers with its place (epoch, last seq, initialized) in the same step; from then on it refuses lines and
+   baselines of a lower epoch. A refusal means a newer reign exists: this one stops.
+2. **Quorum.** The reign needs R = N − W + 1 **initialized** journals (R = 2 with N = 3, W = 2). Since
+   R + W > N, every acked write is on at least one of them; since 2R > N, no two reigns hold the same epoch.
+   A recreated or quarantined claim is not initialized and does not count. The first reign (**genesis**)
+   needs all N members present and no journal holding a write or moved aside as damaged: a reign carries
+   the best journal's seq forward, so a journal at seq 0 has never held one, and a damaged one might have.
+   If every journal is damaged the tenant does not start empty: it stays UNAVAILABLE until an operator
+   restores a journal.
+3. **Best journal.** Of the initialized journals, the one with the highest epoch, then the highest seq. It
+   holds every acked write, and possibly writes that were never acked (on fewer than W members): those are
+   now decided, and applied.
+4. **Baseline.** The best journal folded to one PUT per live row is installed, in 4 MiB chunks, on every
+   present member that promised, and each starts a new tail with a header line. The members that install it
+   are **in sync**. Fewer than W: the reign fails and nothing of it reaches memory, so a line the best journal
+   held but fewer than W members did is decided only once W members hold it.
+5. **Rebuild.** The store receives that baseline as one snapshot (each row once, at its final value, with its
+   revision and deletion stamp, and the revision floor, below) and removes every logged row it does not hold.
+   Every reign rebuilds, even when the store's own place in `stratum.meta` was lost, so partitions lost when
+   two members crash at once come back from the journal. MEMORY rows are left as they are.
+
+Until a reign succeeds, writes answer UNAVAILABLE.
+
+## Readiness (stratum#102)
+
+A member reports grpc.health.v1 service **`stratum.Reign`** on the chassis's shared health manager (the one
+behind the plaintext probe port), through the generated `ServiceManager.setServiceServing`
+(`StratumHandler.ReignReadiness`, from the keeper thread, after every reign attempt and every second). A
+reading or a report that throws is logged and retried; it never stops the keeper, and a reading that throws
+reports NOT_SERVING.
+
+- **SERVING** while its journal holds the baseline of the reign the sequencer last completed and every line
+  since (`ReplicatedJournal.ready`, `MemberJournal.ready`): once W members hold a reign's baseline and the
+  store has it, the sequencer tells each member that installed it that the reign is complete. When that
+  call to one fails, the sequencer calls it again in the background, 1, 2, 4 and 8 s later (five calls in
+  all), while the reign lasts and the member stays in sync. No reign follows and writes go on. A member
+  still not told after that reports NOT_SERVING until a later reign reaches it.
+- **NOT_SERVING** before its first such reign (a restarted member holds an older reign's journal until a
+  reign re-bases it), after a line its journal fails or refuses, after it promises a newer reign, and while it
+  installs another baseline. The sequencer is also NOT_SERVING while a reign is pending (a member joined or
+  left, or a write failed) and while its own journal is out of sync.
+- Until the first report the name answers NOT_FOUND, which the kubelet also treats as not ready. `""` keeps
+  its meaning (the handler has started), so a startup probe does not wait for genesis, which needs every
+  member present.
+- The operator probes it: `readinessProbe: grpc {port: 8444, service: stratum.Reign}`, `""` for the startup
+  probe and TCP for liveness, `podManagementPolicy: Parallel`, and the headless service that serves the
+  seed members' names sets `publishNotReadyAddresses: true` (no member is ready before genesis, which needs
+  all of them to find each other). A rolling update then waits for each replaced
+  member to be back in the in-sync set before it takes down the next one.
+- A member learns that it left the in-sync set only from its own journal: a member the sequencer dropped
+  because a call to it failed or timed out still reports SERVING until the next reign's promise reaches it
+  (the sequencer starts that reign once the member answers its status probe, above).
+
+## Journal I/O is never interrupted
+
+Every file operation of a member's journal (reads, appends, baselines, promises, directory syncs) runs on
+the journal's own thread (`stratum-journal-io`), which nothing interrupts; callers wait for it without being
+interruptible and keep their interrupt. An interrupt during a `FileChannel` read, write or force closes the
+channel: it would fail an append or a reign, or make a healthy journal read as damaged and be moved aside.
+The callers include the keeper thread, which shutdown interrupts, the member's executor threads, and the
+watch drain's floor waits (which also run on the store's `stratum-feed-hold` thread, below). The thread is
+stopped with `shutdown()`, never `shutdownNow()`.
 
 ## The write path
 
-All writes (`Put`, `InsertIfAbsent`, `ReplaceIfUnchanged`, `Delete`, and `Apply` of several) run on one
-member, the **sequencer**: the oldest member of the Hazelcast cluster. Another member forwards the write
-to it (`RecordStore.SequencerCall`, executor `stratum.sequencer`). The log has one writer, so the entry
-locks are plain JVM locks in the sequencer (`store/EntryLocks.java`).
+1. **Admit.** Refused before it takes a seq or a revision: `UNAVAILABLE` (retry) while no reign holds W
+   members or a new one is pending (a member joined or left, a write failed), `FAILED_PRECONDITION` if a
+   reign holds and fewer than W members are in sync (`QuorumGate.require`; a defensive check, since a write
+   that fails below W starts a new reign), `INVALID_ARGUMENT` if its line could exceed `max_line_bytes`.
+2. **Locks.** Take the lock of every entry the operation touches, in the canonical order (record type full
+   name, then key; `store/EntryId.java`).
+3. **Conditions.** Check every op against the stored rows. One failure refuses the whole operation.
+4. **Append.** Assign the revisions and the next seq. The line is sent to every in-sync peer (one ordered
+   sender per peer) and then appended and forced on the sequencer's own journal.
+5. **Ack.** The write waits (at most `write_ack_timeout_ms`) for W members, the sequencer always among
+   them, to have it on disk. The sequencer's own failure refuses the write even if W peers hold it. The
+   sequencer's own force runs in the write path and is not bounded by the timeout: a hung disk there holds
+   its writes.
+6. **Apply.** Write the maps, in seq order. **Publish** to the change feed. **Answer** the revision and the
+   acked level per op.
 
-1. **Locks.** Take the lock of every entry the operation touches, including entries that do not exist
-   yet, in the canonical order (record type full name, then key; `store/EntryId.java`). Every operation
-   uses that order, so two operations over the same entries queue rather than deadlock. Each entry
-   may appear once per operation.
-2. **Conditions.** Check every op against the stored rows. One failure refuses the whole operation and
-   nothing is written.
-3. **Append.** Assign the revisions and the next seq, and append the operation to the redo at the level
-   it is owed. A MEMORY operation is not appended and takes no seq, unless its revisions pass the
-   revision floor (below): then the floor alone is appended, at LOCAL, and the write waits for that ack.
-4. **Ack.** Wait for the redo's ack at that level, up to `write_ack_timeout_ms` (default 10000).
-5. **Apply.** Write the maps. Operations are applied in the order they took their seq (a ticket per
-   operation), so revisions are applied in increasing order.
-6. **Publish.** Publish the applied changes to the change feed.
-7. **Answer.** Return the revision and the acked level per op.
-
-Nothing can read or watch a write before its ack, because nothing is in the maps or the feed before it.
+Nothing can read or watch a write before W members have it on disk.
 
 ### The answers
 
@@ -72,142 +172,120 @@ Nothing can read or watch a write before its ack, because nothing is in the maps
 | `ABORTED` | `ReplaceIfUnchanged` on an entry whose revision (or stored row) is not the expected one |
 | `NOT_FOUND` | `ReplaceIfUnchanged` or `Delete` on an absent entry, or on one held to another namespace |
 | `PERMISSION_DENIED` | `Put` over an entry held to another namespace |
-| `INVALID_ARGUMENT` | an empty operation, or one naming an entry twice |
-| `FAILED_PRECONDITION` | a REMOTE write the redo refuses (see above) |
-| `UNAVAILABLE` | the redo did not ack in time, refused, or is unreachable; the store has not replayed yet; the sequencer did not answer a forwarded call |
+| `INVALID_ARGUMENT` | an empty operation, one naming an entry twice, or one whose line would exceed `max_line_bytes` |
+| `FAILED_PRECONDITION` | a write owed REMOTE; a reign holds and fewer than W members are in sync (nothing written) |
+| `UNAVAILABLE` | the append was not acked by W members (the sequencer among them) in time; no reign can hold W members (nothing written, no seq taken); a reign is pending or under way; the store has not replayed yet |
 
-**UNAVAILABLE after an append means the outcome is unknown.** The append may be in the log. It is not
-applied now, but if it is in the log it is applied at the next replay. So a retry can see its own earlier
-attempt: a retried `InsertIfAbsent` can answer `ALREADY_EXISTS`, and a retried `ReplaceIfUnchanged`
-can answer `ABORTED`. A caller that retries should read the entry back when that matters.
+**UNAVAILABLE after an append means the outcome is unknown.** The line may be on some members' disks. It is
+not applied now; the next reign decides it: if the best journal holds it, it is applied. A retried
+`InsertIfAbsent` can answer `ALREADY_EXISTS`, and a retried `ReplaceIfUnchanged` can answer `ABORTED`. A caller
+that retries should read the entry back when that matters.
 
-### While the redo is unreachable
+### Failures
 
-Writes owed LOCAL or REMOTE are refused (UNAVAILABLE). After a failed ack the sequencer drops its append
-stream and marks itself out of sync; it does not write again until it has replayed. The keeper thread in
-`StratumHandler` retries the replay with backoff (1 s, doubling to 30 s). A replay that receives no entry for
-60 s (`GrpcRedoLog.REPLAY_IDLE_TIMEOUT`, reset by every entry, not a total deadline) is cancelled and fails
-UNAVAILABLE, so a stalled redo stream never holds the store's write gate: the keeper retries it (#81).
-Reads of what is already in memory keep working. MEMORY writes are refused too while the sequencer is out of sync.
+- **A peer fails an append** (I/O error, full disk, crash): it leaves the in-sync set. The store keeps
+  writing while W members remain in sync, and a reign re-bases it once it answers the sequencer's status
+  probe (backoff 1 s doubling to 30 s).
+- **The sequencer's own append fails**: the write is refused and the next write starts a reign. A torn line
+  left by the failure is dropped when the journal is read again; a complete one is kept and decided by the
+  reign like any other.
+- **A process dies mid-append**: at open, a torn last line is dropped (`AppendLog.scanLines`); a complete
+  line no other member has is kept, and decided by the next reign. No operator recovery is needed.
+- **A journal fails verification** (bad checksum, a seq gap, a line of another epoch, an unreadable
+  baseline, or an I/O error reading it): it is moved aside (`*.damaged-<ms>`, kept for inspection), the member
+  starts uninitialized, and the next reign re-bases it. Its promise is kept, and so are the moved files, which
+  bar a genesis (above). An unreadable promise or tenant stamp refuses the start. Lines are read with the
+  format's bound, not `max_line_bytes`, so lowering the limit never makes a journal unreadable.
 
-## Start: replay
+## Recovery scenarios
 
-Every start replays the tenant from the redo (`RecordStore.catchUp`): first the compacted snapshot (one
-PUT per live entry), then the tail behind it in seq order. A full restart, a start on another cluster
-and a restore after a region loss are the same operation. Restore is to the latest state.
+| Event | Result |
+|---|---|
+| One member crashes or restarts | The others hold W: writes go on after one reign. The member is re-based when it returns. |
+| Rolling restart | One member at a time: writes go on throughout, with a reign at each leave and join. |
+| Full stop and start | The first reign with R initialized journals present replays the best one: every acked write, every delete, every revision. |
+| One claim lost (recreated empty) | The other two hold every acked write (any two of three include one that holds it). The empty claim does not count toward R and is re-based. |
+| Two members lost at once | The survivor alone is not R: writes answer UNAVAILABLE until one returns with its claim; then the maps are rebuilt from the journal. |
+| W claims lost | Acked writes held only by them are lost. Outside the contract. |
 
-Until the first replay finishes, reads and writes answer UNAVAILABLE (`RecordStore.readable()`, checked
-by every generated read, write and watch). The flag lives in `stratum.meta`, so it is raised once per
-cluster lifetime and not lowered by a later takeover.
+## Start: replay and revisions
 
-Each entry's revision is restored from the log, and the next revision continues past the highest seen,
-which includes the log's **revision floor** (#82). Compaction keeps only live entries, so it can fold away
-the highest revision ever issued (a deleted entry's), and a MEMORY write's revision is never in the log at
-all. The floor is one more entry, `stratum/revision-floor` (a name no proto message can have, so no build
-holds it as a record type and a replay only reads its revision), that is never deleted, so compaction
-always keeps its latest PUT. The sequencer never answers a revision above the floor it has appended: a
-write whose revisions pass it carries a new floor, 1024 past them (`REVISION_FLOOR_STEP`), in its own
-append, so the floor is acked with the write, and few appends carry it. A replay resumes above the floor,
-so a restart skips at most that many revisions; revisions only ever had to increase.
+Every start opens the member's journal first, before the member joins, binds it to the tenant and reads it
+(verifying every line). Until the first reign finishes, reads and writes answer UNAVAILABLE
+(`RecordStore.readable()`).
 
-### Sequencer takeover
+Each entry's revision is restored from the journal, and the next revision continues past the highest seen,
+which includes the **revision floor** (#82): the entry `stratum/revision-floor`, raised 1024 past a write's
+revisions in that write's own line (`REVISION_FLOOR_STEP`). A reign resumes above the floor, so it skips at
+most that many revisions. A MEMORY write's revision is never in the journal.
 
-When the sequencer leaves, the next oldest member becomes the sequencer. It does not know the log's tail,
-so it replays before it writes, and it applies **only seq > applied** (`applied_seq` in `stratum.meta`,
-which survives in memory with the backups). A write the old sequencer appended but never applied is
-therefore applied now, not lost. Writes in the meantime answer UNAVAILABLE; the caller retries.
-
-If the redo's snapshot already folds in seqs past `applied` (the store fell behind compaction), the
-snapshot replaces the maps: any entry it does not carry is removed. Every open watch is then ended, on
-every member, so watchers start again from a snapshot.
-
-A cluster merge can make another member the oldest. The member that stops being the sequencer marks
-itself out of sync, and replays if it ever becomes the sequencer again.
-
-### Two sequencers
-
-A split brain gives each half its own oldest member, and so two sequencers. The redo's strict seq is the
-fence: an append succeeds only if it follows the log's last seq exactly. The half that appends second is
-refused, replays (taking in the other half's writes), and checks conditions again against the whole log.
-So the log stays one sequence and no condition is decided against a state the log has moved past. Reads
-in either half can be stale while the split lasts.
+A reign reads the best journal whole and rewrites every member's baseline, so its time and memory grow with
+the tenant's live rows plus the tail since the last reign, and every membership change costs one baseline
+write per member.
 
 ## Members, zones, footprint
 
-- Every member is the same: it holds partitions (primaries and backups) of every record map and answers
-  queries over them (`hazelcast/StratumMapConfig.java`). A query (`List`, `Count`) is a scatter-gather
-  across the members. A point `Get` is read on the sequencer with the entry locked, so it sees a write
-  as soon as the write is answered.
-- `STRATUM_BACKUP_COUNT` (default 1) synchronous backups per map. Backups are memory, for availability.
-- `STRATUM_ZONE` (set by the operator from the node's `topology.kubernetes.io/zone`) makes backups
-  zone-aware: a partition's backup is never in its primary's zone, so a zone loss costs no row while
-  another zone holds a member. Unset, backups are not zone-aware.
+- Hazelcast holds the maps, serves the generated query plane and carries the change feed and the journal
+  calls between members (the executor `stratum.journal`). `STRATUM_BACKUP_COUNT` and `STRATUM_ZONE` set the
+  maps' backups; the journals do not depend on them.
 - No eviction. Each tenant's whole dataset stays resident, and the memory request is sized for it
-  (`hazelcast_memory_mb`).
-- **A single member is allowed.** It trades availability, not durability: a restart is downtime until
-  the replay finishes, and nothing acked at LOCAL or REMOTE is lost. MEMORY writes are lost on any full
-  restart, whatever the member count.
-- Members are found through the tenant's own `StratumTenantConfig.seed_members` (#26), a tenant-scope
-  config slice that kernel holds in `ConfigState.tenant_configs` and serves to each instance pinned to
-  its own tenant, keyed by the tenant's namespace (`/tenants/<name>`, kernel#34): the member takes the
-  one entry delivered, never looking it up by its tid, and refuses more than one (#50); the operator derives each tenant's list from the deployment's rendering (operator#2)
-  and delivers it as that slice, never in the deployment-wide `Config`, which every tenant's Stratum
-  shares. The join is TCP/IP to those members only, never multicast. A member whose tenant has no seed
-  members, or whose list does not name it, refuses to start; a single member or a dev run sets
-  `127.0.0.1`. A changed list applies at the next start.
-- Member traffic never crosses the network as Hazelcast's own (#17). Hazelcast binds to loopback only
-  (`grpcconfig.member_port.target_address`) behind the generated member port (tacplus#212): server TLS
-  with the instance's auto-TLS certificate, then a kernel token for audience `member:stratum` in each
-  direction, refreshed in-band. A port admits only a Stratum member of this same tenant, forwards nothing
-  before a valid token and has no plaintext fallback; outbound, a member refuses a port whose certificate
-  is not this tenant's Stratum. Each member is known everywhere by the loopback alias `127.0.2.<i+1>`
-  of its place `i` in `seed_members`, forwarded on every other member to its member port
-  (`MemberNetwork`).
-- The cluster name is `stratum-<tid>`, the tid taken from the instance's own SPIFFE identity
-  (`/tenants/<tid>/services/stratum`), never from config. Two tenants' members that reach each other's
-  port never form one cluster (#18): a second guard behind the member port.
+  (`hazelcast_memory_mb`), plus a reign's copy of the journal.
+- The members are found through the tenant's own `StratumTenantConfig.seed_members` (#26), served to each
+  instance pinned to its own tenant (#50).
+- Member traffic never crosses the network as Hazelcast's own (#17): Hazelcast binds to loopback behind the
+  generated member port (tacplus#212).
+- The cluster name is `stratum-<tid>`, the tid taken from the instance's own SPIFFE identity (#18).
 
 ## Watch
 
-`Watch<T>Changes` exists on every record type (`ChangeFeed.java`, and the watch method emitted by
-`RecordMapImplGenerator.writeSurface`).
+`Watch<T>Changes` exists on every record type (`ChangeFeed.java`).
 
-- **Only applied writes.** The feed is fed with what the sequencer applied, which is only what the redo
-  acked at the level owed. A refused write is never delivered.
-- **Revision order.** The sequencer publishes each applied operation once, in commit order, on a
-  Hazelcast reliable topic (`stratum.changes`); every member delivers it to its own watchers.
+- **Only applied writes**, which are only writes W members hold. A refused write is never delivered.
+- **Revision order**, on a Hazelcast reliable topic (`stratum.changes`).
 - **Snapshot, then changes.** A watch from 0 sends the rows in memory, then the changes after the feed
-  revision read before the scan. A change made during the scan can appear both in the snapshot and as a
-  change; applying it again is a no-op.
-- **Resume.** Each member keeps the last 4096 changes per record type (`ChangeFeed.HISTORY`). A watch
-  resuming from a revision inside that history gets every change after it. One older than that is
-  answered `OUT_OF_RANGE`, and the caller re-watches from 0.
-- **Watches end** (UNAVAILABLE, "watch again") when a member misses changes on the topic (a gap in the
-  topic's sequence; the ring buffer holds 65536 operations), when the store is rebuilt from a snapshot
-  (above), and when the store shuts down. The member's history is cleared at the same time.
+  revision read before the scan.
+- **Resume** within the last 4096 changes per record type (`ChangeFeed.HISTORY`); older is `OUT_OF_RANGE`.
+- **A reign restores rows, not their change history.** A watch resuming from a revision issued before it is
+  answered `OUT_OF_RANGE` (`RecordStore.watchRevision`), and re-watches from 0.
 - A watch is held to the caller's namespace; a fleet-wide (`/system`) caller sees every namespace.
 
 ## Soft-deletion expiry (built, not enabled)
 
-stratum#89, decision D5 (a hidden row never comes back). Only the local journal stamps deletions, and no
-generated record type passes a grace yet, so nothing expires in a deployment today.
+stratum#89, decision D5 (a hidden row never comes back). The sequencer stamps deletions over any journal
+(the replicated journal in production; the in-memory test log stamps nothing), and no generated record type
+passes a grace yet, so nothing expires in a deployment today.
 
 - **The stamp.** The first flagged write of a row records the store's time in `RedoChange.deleted_at_ms`.
-  A row's deadline is that stamp plus its type's grace. A row with no stamp (written before stamping
-  existed) never expires.
+  It is journalled with the row, kept with it in memory in `stratum.deleted-at`, folded into every reign's
+  baseline and restored by every reign. A row's deadline is that stamp plus its type's grace. A row with no
+  stamp (written before stamping existed) never expires.
 - **The store's time** is `max(floor, now)`, with a forward jump of `now` bounded (below), and reading it
   raises the floor. The journal holds the floor as a `stratum/clock-floor` entry. It rides on every local
   append when the time has advanced, and before any answer that hides a row it is appended alone unless the
   journal already holds a floor at or past that row's deadline, so after a restart the store's time starts
   at least where every hiding decision was taken. A clock stepped back, or a restart with the wall clock
-  behind a deadline, shows nothing again. Compaction cannot lose the entry today: only the local journal
-  carries it, and the local journal neither compacts nor retires segments (the remote redo, which compacts,
-  never receives it). A replay reads it from snapshot entries as well as the tail, so a compaction added
-  later keeps it as long as it keeps the entry's latest PUT whole, with the `deleted_at_ms` that carries the
-  floor; that compaction must add a test for it. A new
-  journal has no floor, so its first reading is believed: a volume created while the clock is far ahead
+  behind a deadline, shows nothing again. The floor counts as held only once W members have its line, like
+  any write, so the best journal of every later reign holds it; a reign's baseline folds the entry's latest
+  PUT whole, with the `deleted_at_ms` that carries the floor, and every reign starts the store's time at
+  least there, on whichever member is the sequencer. Only the sequencer's time is journalled, so only it
+  decides expiry: a List or a Watch on another member holds back a row its own time finds expired and asks
+  the sequencer (`RecordStore.holdUpTo`), which answers the latest time up to that deadline that its own
+  time has reached and the journal holds; only rows within it are left out. Before it answers anything that
+  hides a row, the member publishes the acked floor in `stratum.meta` (`clock_floor`), and every other
+  member's time is floored there, so no member whose clock is behind shows a row a reader was told is
+  hidden while `stratum.meta` keeps the floor. The publish runs once the answering thread holds no part of
+  the store's gate; for a watch drain it runs on the store's `stratum-clock-floor` thread, so the drain
+  makes no Hazelcast call. If the publish fails, the answer that would hide the row fails UNAVAILABLE in its
+  place (a watch ends with a message that says nothing about expiry), and its retry publishes again. So
+  every hiding answer costs a `stratum.meta` read and depends on that map being available (D5 over
+  availability). Each publish reads `stratum.meta` first, so a floor the map lost is published again
+  before the next hiding answer; until then (or the next replay) a member whose clock is behind may show a
+  row hidden before the loss. Reads that hide nothing never publish, so they never fail on it. Nothing else
+  answers a row hidden, so a failed publish needs no retry of its own. Every replay publishes the journal's
+  floor again before the store serves (`stratum.meta` may have lost it), and a failure fails the replay. A
+  new journal has no floor, so its first reading is believed: a tenant created while the clock is far ahead
   keeps its store time there until real time reaches it (deletions expire late meanwhile), and the only
-  remedy is editing the journal. A journal written before this change has no floor entry either (no
+  remedy is editing the journals. A journal written before this change has no floor entry either (no
   deployment stamps yet, so none needs one).
 - **Forward jumps are bounded** by two settings. Between two readings the store's time advances by the
   monotonic time between them plus a slack, which a jump spends. Real time refills the slack at
@@ -236,15 +314,15 @@ generated record type passes a grace yet, so nothing expires in a deployment tod
     an ordinary clock correction at once. The monotonic clock does not count a suspended host, so a jump
     after a suspend is caught up the same way.
 - **Reads.** Get, List, Count, Sample, the direct row read and every Watch snapshot leave out a row past its
-  deadline. One page is one pinned index reader at one store time. A later page pins a new reader at a later
+  deadline. One page is one scan of the resident maps at one store time. A later page scans at a later
   time, so a row that expires between pages is left out of the later pages, while a row already returned is
   not taken back, and the total can shrink. A query handle keeps only its filter and namespace, never rows.
   A page applies its filter first and decides expiry only for rows the filter admits, so a row outside the
   query never refuses or delays it. A page that hides a row waits for the journal's floor unless the floor
   is already acked past the deadline (then it waits for nothing), so the first page after a row expires
   pays one append and fsync.
-  `RecordStore.revision()` and a cached map entry still hold an expired row; nothing in production reads
-  them to answer a client.
+  `RecordStore.revision()` and the maps still hold an expired row; nothing in production reads them to
+  answer a client without the check.
 - **Writes.** Every local write reads the store's time when it takes its ticket (so a wall clock reading of
   zero or less refuses every local write), and decides each op's expiry before that op's own condition, so
   no other answer describes a hidden row. On an expired row a PUT or an InsertIfAbsent is refused
@@ -266,13 +344,14 @@ generated record type passes a grace yet, so nothing expires in a deployment tod
   floor at the deadline (unless it is already acked at or past it), and a restart with the wall clock
   behind the deadline does not show the row to the watcher's relist. A cut takes only changes whose
   deadline that floor holds; one that expires meanwhile stays, and the subscription ends when it reaches
-  it. When the floor cannot be appended or waited for (this member is not the sequencer or is out of
-  sync, the drain was interrupted while it waited, the caller holds the store's gate, or the store is
-  shutting down), the watch ends with a message that says nothing about expiry. The wait is outside the
+  it. When the floor cannot be appended or waited for (the sequencer is out of sync or cannot be reached,
+  its time has not reached the deadline, the drain was interrupted while it waited, the caller holds the
+  store's gate while the floor still needs appending, or the store is shutting down), the watch ends with a message that says nothing about
+  expiry. The wait is outside the
   feed's lock, so no delivery waits on the journal; a drain that needs a floor waits for it, and those
   appends queue on the store's one `stratum-feed-hold` thread, never on the drain: the watch runtime
-  interrupts a drain when its last watcher leaves, and an interrupt during the local journal's write or
-  force would close its channel. A resume across any change that can expire, expired yet or not, is
+  interrupts a drain when its last watcher leaves. Every journal file operation itself runs on the member journal's
+  own thread, which nothing interrupts (above), so an interrupt never reaches a journal file. A resume across any change that can expire, expired yet or not, is
   refused OUT_OF_RANGE and relists, since the row may expire before the watch runtime hands the change
   on; a change that can expire and has left the history (an overflow, a reset, a cut) counts too. That
   check runs before the feed subscription exists, so the subscription checks the resume cursor again and
@@ -280,8 +359,8 @@ generated record type passes a grace yet, so nothing expires in a deployment tod
   one subscription per scope, so only the cursor of the watch that creates it is checked there; a watch
   that joins an existing scope relies on the runtime's own relist when its cursor is older than the
   oldest change it buffers. A live watch normally takes a change as it is committed, so the feed's check
-  mostly catches changes taken late, as after a replay. A replayed delete of a soft-deleted row, whose
-  stamp the maps do not hold, resets every watch.
+  mostly catches changes taken late, as after a replay. A replayed delete of a soft-deleted row resets
+  every watch, and every reign resets every watch anyway.
   These relists are conservative and per type (a soft deletion in one namespace relists every namespace's
   resumes). When the feed ends a subscription, the generated runtime closes that scope's stream: every
   client on that scope sees a clean end of stream, not the reason, and must watch again on its own. A watcher that received a soft deletion before its
@@ -296,44 +375,64 @@ generated record type passes a grace yet, so nothing expires in a deployment tod
 
 ## Tenant deletion
 
-Decision: `decisions/tenant-deletion-2026-10-27.md`. Deleting a tenant deletes all its data. Its
-Stratum, and so its in-memory rows, go with its namespace (`tac-<deployment>-<tid>`), and the redo
-service deletes its log at both sites (redo#1). Stratum itself does nothing on deletion: it holds nothing
-that outlives its pods.
+Decision: `decisions/tenant-deletion-2026-10-27.md`. Deleting a tenant deletes all its data: its Stratum goes
+with its namespace, and every member's claim (and the disk behind it) must be deleted with it.
 
-## Known gaps
+## Known gaps (stratum#87)
 
 - **Soft-deleted rows are not purged.** A row with `(spec.deleted_flag)` set stays in memory, and in the
-  redo's snapshot, until someone deletes it. The daily checkpoint used to purge such rows after
+  journal's baselines, until someone deletes it. The daily checkpoint used to purge such rows after
   `deleted_max_age`; it was removed with the rest of the disk path and nothing replaces it yet. Queries
   still exclude flagged rows unless `include_deleted` is set. Expiry hides such a row once its grace has
   passed (above), but a purge still has to remove it: a sweep on the sequencer that issues a delete through
   the write path, conditional on the row's revision and flag still being the expired ones. It has to be an
   internal op, since a client's Delete of an expired row answers NOT_FOUND, and its watch delete must not
   carry the row's bytes.
-- **Revisions are store-assigned**, one int64 counter across all record types, not the redo seq. A MEMORY
-  write takes a revision but no seq, and one operation takes one seq but a revision per op. The revision
-  is kept in the log (`RedoChange.revision`) so a replay restores it exactly; the counter's high-water
-  mark is kept there too, as the revision floor (above), since the redo's snapshot header carries only a
-  seq (PROPOSALS.md).
 - **MEMORY writes are per cluster lifetime.** They are not in the log, so a full restart loses them by
   definition.
-- **Point-in-time restore** is done by editing the redo log by hand.
-- **REMOTE** is refused until redo#1 step 2 lands (above).
+- **Point-in-time restore** is done by editing the journals by hand.
+- **A reign rewrites every baseline.** No incremental catch-up: re-admitting a member, and every membership
+  change, rewrites the whole tenant on every member, rebuilds the maps and ends every watch. A present member
+  whose disk keeps failing repeats that every 30 s at most (backoff). Baselines are bounded only by the 2 GiB
+  strict read.
+- **A reign's calls use `write_ack_timeout_ms`.** Installing a large baseline on a peer, or reading a large
+  best journal from one, must finish within it, or the reign fails and retries. A separate, size-aware reign
+  timeout is future work.
+- **A sequencer whose own disk fails cannot write**, even with two healthy members: it does not step down.
+  Replace its pod (or its claim).
+- **Reads go on over maps a reign has not rebuilt.** With two members crashed (one backup), the survivor
+  cannot hold a reign, yet reads keep answering from the maps it still has, which may lack the lost
+  partitions' rows, until a member returns and a reign rebuilds them. During a reign, reads see each row at
+  its value before or after, and rows the reign removes until it removes them.
+- **No group commit**, and the sequencer forces its own line on the write path.
+- **The tail grows until the next reign.** A tenant with no membership change keeps one tail; there is no
+  periodic checkpoint.
+- **No restore drill, no stale-writer test on real storage, no live verification.** Everything here is
+  tested in one JVM with three members (`ReplicatedJournalTest`); nothing has run on a cluster.
+- **Revisions are store-assigned**, one int64 counter across all record types, not the journal seq.
 
 ## Verification
 
-- `server/src/test/java/com/github/tacplusdev/stratum/store/RecordStoreTest.java`: the write answers,
-  Apply all or nothing, lock order (canonical, UTF-8 byte order) and no deadlock between opposed
-  multi-entry writes, apply-after-ack, a write whose ack never comes (refused, applied only by the next
-  replay), refusal while the redo is unreachable, REMOTE refused, reads refused until the replay, replay
-  of snapshot and tail at start, a full restart, forwarding to the sequencer, a takeover that applies its
-  predecessor's tail, and Watch delivering only acked writes on the sequencer and on another member.
-- `.../store/CompactedRevisionTest.java`: after a compaction folded the highest revision away, and after
-  a full restart lost MEMORY writes, the next revision still exceeds every one issued (#82).
-- `.../store/EntryLocksTest.java`: lock order and map locks excluding their entries.
-- `.../RecordWriteSurfaceE2ETest.java`: the same answers over gRPC through the generated wrapper, Get's
-  revision, Apply, and `Watch<T>Changes` (snapshot, then only acked writes).
+- `.../store/ReplicatedJournalTest.java`: three in-process members, each with its own journal directory: a
+  write on every member's disk and acked on two, a multi-row Apply as one line; no reign and no write when
+  only one member is durable, a write not applied when in-sync peers fail, then refused before it takes a seq
+  (`UNAVAILABLE`); a write the sequencer's own disk refuses not acked though both peers hold it; a
+  line on one disk reaching memory only once W members hold it; a line over `max_line_bytes` refused
+  before it takes a seq; every journal damaged not starting the tenant empty; the sequencer
+  killed mid-stream and restarted, then a full stop; a rolling restart of all three; a full stop and start
+  with rows, deletes, an Apply and revisions; two members crashing and the maps rebuilt; an acked write
+  surviving the loss of one of the two claims that held it, with the stale member as sequencer; a recreated
+  claim not counting toward R; a genesis that reached one disk; a damaged journal moved aside and re-based;
+  a torn last line dropped and an unacknowledged complete one decided; a volume of another tenant (or with
+  no stamp) refused; promises refusing an older reign's lines and baselines; unsupported N and W refused;
+  MEMORY rows not recovered; deletion stamps kept with the row and recovered.
+- `server/src/test/java/com/github/tacplusdev/stratum/JournalStartupTest.java`: the start refuses without
+  `local_journal` before anything else, refuses a relative, empty or missing `disk_dir`, a volume already
+  open and a volume of another tenant; `min_durable_copies` defaults to 2 and 0 fails validation.
+- `.../store/RecordStoreTest.java`: the write answers, Apply all or nothing, lock order, apply-after-ack,
+  REMOTE refused before it takes a seq, replay at start, forwarding, and Watch delivering only acked writes,
+  against an in-memory log (`store/InMemoryRedoLog.java`).
+- `.../store/CompactedRevisionTest.java`: the next revision exceeds every one issued (#82).
+- `.../RecordWriteSurfaceE2ETest.java`: the same answers over gRPC through the generated wrapper.
 
-The redo service is an in-memory log with the redo's rules (`store/InMemoryRedoLog.java`); no test runs
-against a deployed redo.
+No test runs on a real block volume, across a pod replacement, or on a cluster.

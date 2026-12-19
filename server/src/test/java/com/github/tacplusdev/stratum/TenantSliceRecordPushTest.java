@@ -391,7 +391,7 @@ class TenantSliceRecordPushTest {
     }
 
     /**
-     * A restart replays the tenant from the redo and the feed sends the snapshot
+     * A restart replays the tenant from its journal and the feed sends the snapshot
      * again, at the slice's own revision: a member that has written nothing since
      * it started still pushes what the store holds.
      */
