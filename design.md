@@ -15,12 +15,14 @@ Decision: tacplus-dev/roadmap `decisions/stratum-per-tenant-2026-10-25.md`. Issu
 
 - **Per tenant.** `(spec.service) = {tenant_owned: true}`: one Stratum per tenant, `people` included,
   placed by config. No tenant is special in code.
-- **In memory.** Rows live in Hazelcast maps, one per record type, spread across the tenant's members.
-  Backups are zone-aware (`STRATUM_ZONE`). Nothing is evicted; the whole dataset stays resident. Memory
-  is for availability, not durability.
-- **Durability is the redo service.** A write is applied only after the redo service acked it at the
-  record type's durability level (MEMORY, LOCAL, REMOTE). Every start replays the tenant from the redo.
-  See [docs/DURABILITY.md](docs/DURABILITY.md).
+- **In memory.** Rows live in Hazelcast maps, one per record type. Nothing is evicted; the whole dataset
+  stays resident and every read and query is served from it.
+- **Durability is the members' journals** (stratum#87): a tenant runs three members, all serving writes
+  through the sequencer, and every member journals every write on its own persistent volume through
+  tacplus's generated diskstore. A write owed LOCAL is applied only after W members (`min_durable_copies`,
+  default 2) have forced its line; MEMORY is not journalled; REMOTE is refused. A new reign of the journal,
+  at every start and membership change, rebuilds memory from the best journal. There is no redo service. The Lucene disk tier
+  (cold rows, eviction) is the next generation and is dormant. See [docs/DURABILITY.md](docs/DURABILITY.md).
 - **Language:** Java. `tacplus.yaml` sets `records: all`: the generated surface covers every
   `(spec.record)` in the fleet.
 
@@ -57,20 +59,21 @@ Stratum's hand-written code names no record type.
 
 | Path | What it does |
 |---|---|
-| `server/.../StratumHandler.java` | Brings the Hazelcast member and the record store up on the first config; runs the keeper thread that replays whenever this member is the sequencer and out of sync; applies `write_ack_timeout_ms` live. |
-| `server/.../store/RecordStore.java` | The store: sequencer (oldest member) and forwarding, the write path (locks, conditions, append, ack, apply, publish), point reads, replay and takeover, the read gate. |
+| `server/.../StratumHandler.java` | Opens the tenant's journal (`local_journal`, required), then brings the Hazelcast member, the replicated journal over the tenant's seed members and the record store up on the first config; runs the keeper thread that replays whenever this member is out of sync with the journal; applies `write_ack_timeout_ms` live. |
+| `server/.../store/RecordStore.java` | The store: sequencer (oldest member) and forwarding, the write path (locks, conditions, append, ack, apply, publish), point reads, replay, the read gate. Its `localIndex` branches are the dormant disk tier. |
 | `server/.../store/EntryLocks.java`, `EntryId.java` | Entry locks in canonical order (record type, then key); map locks. |
 | `server/.../store/WriteOp.java`, `RecordType.java`, `RecordTypes.java` | One decoded write; what the store knows of a record type. |
-| `server/.../store/RedoLog.java`, `GrpcRedoLog.java` | The redo service through its generated client: one `Append` stream per store, a `Replay` per catch-up, a tenant to `/system` call routed by no field. |
+| `server/.../store/RedoLog.java`, `ReplicatedJournal.java`, `MemberJournal.java` | The journal: every member's own copy (`MemberJournal`: a strict-snapshot baseline and a tail of forced, checksummed `AppendLog` lines, the tenant stamp, the promise) and the sequencer's log across them (`ReplicatedJournal`: reigns, acks at W copies). `LocalRedoLog` is test-only, for the dormant disk tier. |
+| `server/.../store/LocalRecordIndex.java` | Next generation, dormant: the Lucene disk tier. Built only over the test-only `LocalRedoLog`. |
 | `server/.../store/ChangeFeed.java` | Each member's view of committed changes: what Watch serves, with 4096 changes of history per type. |
 | `server/.../hazelcast/StratumMapConfig.java` | Hazelcast config: cluster `stratum-<tid>` (the tid from the instance's own SPIFFE identity), bound to the member port's loopback target, TCP/IP join to the other members only (never multicast), one map per record type, backups, zone-aware grouping, the change topic, the sequencer executor. No eviction. |
 | `server/.../hazelcast/MemberNetwork.java` | Hazelcast behind the generated member port (#17, tacplus#212): which seed is this member, its loopback alias (`127.0.2.<i+1>`, the same on every member), and a forward to each other member's port. |
 | `server/.../hazelcast/ProtoMessageSerializer.java` | Rows travel as (proto full name, proto bytes), never as a Java class name. |
-| `proto/services/stratum.proto` | Config (`hazelcast_memory_mb`, `write_ack_timeout_ms`: the same for every tenant), the tenant-scope slice `StratumTenantConfig` (`seed_members`, per tenant, read from kernel's `ConfigState.tenant_configs`, #26), state, health, the `redolog.Redo` client declaration, and `StratumMembers` (no RPC: `(spec.member_port)`). |
+| `proto/services/stratum.proto` | Config (`hazelcast_memory_mb`, `write_ack_timeout_ms`: the same for every tenant), the tenant-scope slice `StratumTenantConfig` (`seed_members`, per tenant, read from kernel's `ConfigState.tenant_configs`, #26), `local_journal` (`disk_dir`, `max_line_bytes`, `max_checkpoint_bytes`), state, health, and `StratumMembers` (no RPC: `(spec.member_port)`). |
 
 `server/...` is `server/src/main/java/com/github/tacplusdev/stratum`.
 
-Config: `seed_members` (every member's member port, this member's included, in the same order on every member; rendered by the operator from the uni-config, operator#17; required, a single member or a dev run sets `127.0.0.1`), and `grpcconfig.member_port` (`listen_address`, the pod's member port; `target_address`, the loopback address Hazelcast binds, the same port on every member; both required, #17). Environment: `STRATUM_BACKUP_COUNT` (default 1), `STRATUM_ZONE`.
+Config: `local_journal` (required; see docs/DURABILITY.md, "Members and claims"), `seed_members` (every member of the tenant, three in a deployment, each by its pod's stable name, rendered by the operator from the uni-config, operator#17; a one-pod dev run sets `min_durable_copies: 1` and `127.0.0.1`), and `grpcconfig.member_port` (`listen_address`, the pod's member port; `target_address`, the loopback address Hazelcast binds, the same port on every member; both required, #17). Environment: `STRATUM_BACKUP_COUNT` (default 1), `STRATUM_ZONE`.
 
 ## What was removed (stratum#2)
 
@@ -100,3 +103,7 @@ config. Config fields 2 and 4-8 are reserved in `stratum.proto`.
 - **2026-11-07 (Jody, `decisions/s2s-never-crosses-tenants-2026-10-31.md`, addendum; tacplus#258):** the
   redo service is a `/system` service, no longer in the `restore` tenant: Stratum calls it tenant to
   `/system`, and the redo contract's rpcs are routed by no field (tacplus 2.6.16, #53).
+- **2026-12-18 (Jody, stratum#87):** there is no redo service any more. Stratum stays in memory with disk
+  persistence: Hazelcast keeps every row resident and serves every query, and tacplus's diskstore journal,
+  on each member's own persistent volume, is for durability and recovery only. No eviction, cold rows or tiering
+  in 3.0; those are the next generation. Stratum no longer declares the `redolog.Redo` client.

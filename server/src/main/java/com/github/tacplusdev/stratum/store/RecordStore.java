@@ -50,22 +50,32 @@ import com.github.tacplusdev.stratum.model.types.sys.spec.Spec.Durability;
 import com.github.tacplusdev.stratum.model.types.vservices.query.Query;
 
 /**
- * A tenant's record store: its rows in memory, its writes made durable by the
- * redo service before they are applied.
+ * A tenant's record store: its rows in memory, its writes made durable in the
+ * tenant's journal before they are applied.
  *
  * <h2>Where state lives</h2>
  * Rows are in one Hazelcast map per record type (the generated query plane
  * scans them), each entry's revision in {@value #REVISIONS_MAP}, and the
- * store's place in the redo log in {@value #META_MAP}. All of it is memory,
- * replicated across the members for availability. None of it is durable: the
- * redo log is (decisions: stratum-per-tenant-2026-10-25).
+ * store's place in the journal in {@value #META_MAP}. All of it is memory, and
+ * every row stays resident: every read and query is served from it. None of it
+ * is durable: the journal is ({@link RedoLog}; in production the
+ * {@link ReplicatedJournal}, on every member's own volume, stratum#87). The
+ * journal is for durability and recovery only: a start replays it into memory.
+ * A soft deletion's stamp is kept with its row, in {@value #DELETED_AT_MAP}.
+ *
+ * <p>The Lucene disk tier ({@link LocalRecordIndex}: cold rows, disk-backed
+ * scans and point reads, eviction) is the next generation and is dormant: the
+ * store keeps it only over a {@link LocalRedoLog}, which no production path
+ * builds. Every {@code localIndex != null} branch below belongs to it.
  *
  * <h2>The sequencer</h2>
- * The redo log is one sequence per tenant, and an append is refused unless its
+ * The journal is one sequence per tenant, and an append is refused unless its
  * seq follows the last one exactly, so the store has exactly one writer of it:
  * the oldest member of the cluster, the sequencer. Every write and every point
  * read runs there; another member forwards it ({@link SequencerCall}). The
- * entry locks are therefore JVM locks in the sequencer.
+ * entry locks are therefore JVM locks in the sequencer. Every member journals
+ * the sequencer's lines; a write is acked once enough of them hold it
+ * ({@link ReplicatedJournal}).
  *
  * <h2>A write</h2>
  * <ol>
@@ -75,12 +85,12 @@ import com.github.tacplusdev.stratum.model.types.vservices.query.Query;
  *       ABORTED, ReplaceIfUnchanged or Delete on an absent one NOT_FOUND. One
  *       failure refuses the whole operation and nothing is written.</li>
  *   <li>Assign the revisions and the next seq, and append the operation to the
- *       redo at the level it is owed: the highest of its types' levels and what
+ *       journal at the level it is owed: the highest of its types' levels and what
  *       it asked for. A MEMORY write is not appended. Revisions past the log's
  *       revision floor ({@link #REVISION_FLOOR_TYPE}) raise it in the same
  *       append, or, for a MEMORY write, in an append of the floor alone.</li>
- *   <li>Wait for the redo's ack at that level. No ack in time, a refusal or an
- *       unreachable redo refuses the write (UNAVAILABLE): nothing is applied and
+ *   <li>Wait for the journal's ack at that level. No ack in time or a failed
+ *       append refuses the write (UNAVAILABLE): nothing is applied and
  *       nothing is published, and the store replays before it writes again.</li>
  *   <li>Apply it to the maps, in seq order, publish it to the change feed, and
  *       answer.</li>
@@ -89,11 +99,11 @@ import com.github.tacplusdev.stratum.model.types.vservices.query.Query;
  * maps or the feed before it.
  *
  * <h2>Start</h2>
- * Every start replays the tenant from the redo ({@link #catchUp}): the snapshot,
- * then the tail. Reads and writes are refused (UNAVAILABLE) until it has. A
+ * Every start replays the tenant from the journal ({@link #catchUp}): the
+ * snapshot, if the log has one, then the tail. Reads and writes are refused (UNAVAILABLE) until it has. A
  * member that becomes the sequencer replays too, applying only what the store
- * has not applied yet, so a write the old sequencer appended but never applied
- * is not lost: the log is the database. The next revision continues above the
+ * has not applied yet, so a write appended but never applied is not lost: the
+ * log is the database. The next revision continues above the
  * highest one replayed, the revision floor included, so above every revision
  * ever handed out (stratum#82).
  */
@@ -103,7 +113,9 @@ public final class RecordStore {
 
     /** Each entry's revision, keyed by {@link #revisionKey}. */
     public static final String REVISIONS_MAP = "stratum.revisions";
-    /** The store's place in the redo log and whether it has replayed. */
+    /** Each soft-deleted entry's deletion stamp (D5), keyed by {@link #revisionKey}; none for a live row. */
+    public static final String DELETED_AT_MAP = "stratum.deleted-at";
+    /** The store's place in the journal and whether it has replayed. */
     public static final String META_MAP = "stratum.meta";
     /** Applied operations, published by the sequencer in commit order. */
     public static final String CHANGES_TOPIC = "stratum.changes";
@@ -113,6 +125,13 @@ public final class RecordStore {
     static final String APPLIED_SEQ = "applied_seq";
     static final String LAST_REVISION = "last_revision";
     static final String REPLAYED = "replayed";
+    /**
+     * The journal's clock floor as the sequencer last published it (D5): at least
+     * every deadline a hiding answer was given for, published before that answer.
+     * Every other member's time is floored at it ({@link #clock}), so no member
+     * shows a row the sequencer has hidden, whatever its own clock says.
+     */
+    static final String CLOCK_FLOOR = "clock_floor";
 
     /**
      * The log's revision floor (stratum#82): one entry, never deleted, whose
@@ -134,11 +153,11 @@ public final class RecordStore {
      * times (deletion stamps). Like {@link #REVISION_FLOOR_TYPE}, not a record
      * type: a replay only reads it, and the store's time after the replay starts
      * there, so a row hidden before a restart stays hidden after it whatever the
-     * wall clock says. Only the local journal carries it, since only it stamps.
-     * Compaction cannot lose it today: {@link LocalRedoLog} neither compacts nor
-     * retires segments, and the remote redo never receives it. A replay reads it
-     * from snapshot entries as well as the tail, so a compaction added later keeps
-     * it if it keeps the entry's latest PUT whole, {@code deleted_at_ms} included.
+     * wall clock says. Only a journal carries it, since only a sequencer over one
+     * stamps. A replay reads it from snapshot entries as well as the tail, and a
+     * reign's baseline ({@link MemberJournal#fold}) keeps the entry's latest PUT
+     * whole, {@code deleted_at_ms} included, so every reign starts the store's
+     * time at least at every floor a write or a hiding decision was acked with.
      */
     static final String CLOCK_FLOOR_TYPE = "stratum/clock-floor";
     private static final RedoKey CLOCK_FLOOR_KEY = RedoKey.newBuilder().setStringKey("floor").build();
@@ -152,6 +171,9 @@ public final class RecordStore {
     private final HazelcastInstance hz;
     private final RecordTypes types;
     private final RedoLog redo;
+    /** The journal keeps no change history across a replay (see {@link #watchRevision}). */
+    private final boolean localJournal;
+    /** Next generation, dormant: null unless the journal was built with the disk tier. */
     private final LocalRecordIndex localIndex;
     private volatile long ackTimeoutMs;
     private final EntryLocks locks;
@@ -168,7 +190,17 @@ public final class RecordStore {
         t.setDaemon(true);
         return t;
     });
+    /**
+     * Publishes the clock floor for the feed's holds ({@link #holdExpiry}), so the watch drain thread makes no
+     * Hazelcast call; it never takes the gate.
+     */
+    private final ExecutorService floorPublisher = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "stratum-clock-floor");
+        t.setDaemon(true);
+        return t;
+    });
     private final IMap<String, Long> revisions;
+    private final IMap<String, Long> stamps;
     private final IMap<String, Long> meta;
     private final ITopic<ChangeFeed.Committed> changes;
     private final UUID changesListener;
@@ -187,12 +219,17 @@ public final class RecordStore {
     private long appendedClockFloor;
     /**
      * The clock floor the journal is known to hold: every append up to it is acked.
-     * Only the local journal carries a floor, and it acks an append only once the
-     * line is forced (it takes LOCAL appends only, and a line it may not have forced
-     * makes the volume need recovery), so every ack counted here is fsynced,
-     * including a floor that rode on another write's append.
+     * A journal acks an append only once W members have forced its line, so every
+     * ack counted here is on W disks and in every later reign's baseline, including
+     * a floor that rode on another write's append. It stays true on a member that
+     * is no longer the sequencer.
      */
     private volatile long ackedClockFloor;
+    /**
+     * Whether a hiding answer this thread is giving, while it holds the gate, owes the clock floor: the
+     * thread's outermost release publishes it ({@link #oweClockFloor}).
+     */
+    private final ThreadLocal<boolean[]> owedHere = ThreadLocal.withInitial(() -> new boolean[1]);
     private long nextTicket;
     private long turn;
     private volatile boolean inSync;
@@ -244,11 +281,13 @@ public final class RecordStore {
         this.hz = hz;
         this.types = types;
         this.redo = redo;
+        this.localJournal = redo instanceof LocalRedoLog || redo instanceof ReplicatedJournal;
         this.localIndex = redo instanceof LocalRedoLog local ? local.newIndex(types) : null;
         this.ackTimeoutMs = ackTimeout.toMillis();
         this.locks = locks;
         this.onSequencerWork = onSequencerWork;
         this.revisions = hz.getMap(REVISIONS_MAP);
+        this.stamps = hz.getMap(DELETED_AT_MAP);
         this.meta = hz.getMap(META_MAP);
         this.changes = hz.getReliableTopic(CHANGES_TOPIC);
         this.changesListener = changes.addMessageListener(new ChangeListener(feed));
@@ -278,7 +317,7 @@ public final class RecordStore {
 
     public HazelcastInstance hazelcast() { return hz; }
 
-    /** How long a write waits for the redo's ack before it is refused. */
+    /** How long a write waits for the journal's ack before it is refused. */
     public void setAckTimeout(Duration ackTimeout) {
         this.ackTimeoutMs = ackTimeout.toMillis();
     }
@@ -287,13 +326,17 @@ public final class RecordStore {
 
     public ChangeFeed feed() { return feed; }
 
-    /** Whether this member is the one that writes the redo log. */
+    /** Whether this member is the one that writes the journal. */
     public boolean isSequencer() {
         Set<Member> members = hz.getCluster().getMembers();
         return !members.isEmpty() && members.iterator().next().localMember();
     }
 
-    /** Local reads also require a completely rebuilt, synchronized index. */
+    /**
+     * Whether reads are served: after the first replay. Reads of the resident
+     * maps go on while the store is out of sync; the dormant disk tier also
+     * requires a completely rebuilt, synchronized index.
+     */
     public boolean readable() {
         return (localIndex == null || inSync) && hasReplayed();
     }
@@ -311,7 +354,7 @@ public final class RecordStore {
     public void requireReadable() throws ProtoException {
         if (!readable()) {
             throw new ProtoException(ProtoException.UNAVAILABLE,
-                    "the record store has not replayed its tenant from the redo service yet");
+                    "the record store has not replayed its tenant from the journal yet");
         }
     }
 
@@ -333,7 +376,7 @@ public final class RecordStore {
      * the row as it last saw it.
      */
     public long watchRevision(String type, long fromRevision, LongSupplier snapshot) {
-        if (localIndex == null) {
+        if (!localJournal) {
             return snapshot.getAsLong();
         }
         gate.readLock().lock();
@@ -350,7 +393,7 @@ public final class RecordStore {
             }
             return Math.max(recoveredThrough, snapshot.getAsLong());
         } finally {
-            gate.readLock().unlock();
+            releaseShared();
         }
     }
 
@@ -433,6 +476,9 @@ public final class RecordStore {
                     throw new ProtoException(ProtoException.UNAVAILABLE, "local index scan failed", failure);
                 }
             }
+            if (localJournal && type.hasDeletionGrace()) {
+                return scanHidingExpired(type, rowClass, admit, collect);
+            }
             return map(type).values().stream().filter(message -> {
                 if (!admit.test(message)) {
                     return false;
@@ -446,9 +492,72 @@ public final class RecordStore {
             throw new ProtoException(ProtoException.INTERNAL, "record scan failed", failure);
         } finally {
             if (localIndex != null) {
-                gate.readLock().unlock();
+                releaseShared();
             }
         }
+    }
+
+    /**
+     * A scan of a type with a deletion grace over the resident maps, which leaves
+     * out every row whose soft deletion is past its deadline (D5). A row this
+     * member's time finds past its deadline is held back; the latest such
+     * deadline goes to {@link #holdUpTo}, and only the rows whose deadline the
+     * answer covers are left out: the sequencer's time has reached them and the
+     * journal's floor keeps them hidden. The others are handed on after all. As
+     * on the disk tier, a row that changed meanwhile (an undelete decided before
+     * the deadline) refuses the scan, since the answer would hide a row that is back.
+     */
+    private <T extends Message> long scanHidingExpired(RecordType type, Class<T> rowClass, Predicate<Message> admit,
+            Consumer<T> collect) {
+        record Held(Message row, String revisionKey, long deadline, long revision) { }
+        long now = 0;
+        long latest = 0;
+        long n = 0;
+        List<Held> held = new ArrayList<>();
+        for (Map.Entry<String, Message> e : map(type).entrySet()) {
+            Message row = e.getValue();
+            if (!admit.test(row)) {
+                continue;
+            }
+            if (type.isDeleted(row)) {
+                String revisionKey = type.fullName() + '\u0000' + e.getKey();
+                Long stamp = stamps.get(revisionKey);
+                long deadline = type.deletionDeadline(row, stamp == null ? 0 : stamp);
+                if (deadline > 0) {
+                    if (now == 0) {
+                        now = clock();
+                    }
+                    if (now >= deadline) {
+                        Long revision = revisions.get(revisionKey);
+                        held.add(new Held(row, revisionKey, deadline, revision == null ? 0 : revision));
+                        latest = Math.max(latest, deadline);
+                        continue;
+                    }
+                }
+            }
+            collect.accept(rowClass.cast(row));
+            n++;
+        }
+        if (held.isEmpty()) {
+            return n;
+        }
+        // trace: unrelated: a scan carries no request's trace_id to the store
+        long covered = holdUpTo(latest, "");
+        // Every write that took its ticket before the floor was acked is applied now, and every later one
+        // reads a time at or past the deadlines covered.
+        for (Held h : held) {
+            if (h.deadline() > covered) {
+                collect.accept(rowClass.cast(h.row()));
+                n++;
+                continue;
+            }
+            Long revision = revisions.get(h.revisionKey());
+            if (revision != null && revision != h.revision()) {
+                throw new ProtoException(ProtoException.UNAVAILABLE,
+                        "a row changed while this scan hid it as expired; retry");
+            }
+        }
+        return n;
     }
 
     /** Rows held across every record type. */
@@ -485,7 +594,7 @@ public final class RecordStore {
      * The revision of the entry of {@code type} with {@code key}, 0 when the
      * store holds none, read on this member. Unlike {@link ChangeFeed#lastRevision},
      * which counts only what this member's feed has delivered, it holds for an
-     * entry replayed from the redo or written before this member joined.
+     * entry replayed from the journal or written before this member joined.
      */
     public long revision(String type, RedoKey key) {
         EntryId id = new EntryId(type, key);
@@ -517,7 +626,7 @@ public final class RecordStore {
      * applies whatever the store has not applied. Does nothing on a member that
      * is not the sequencer, or on one already in sync.
      *
-     * @throws ProtoException UNAVAILABLE when the redo cannot be replayed
+     * @throws ProtoException UNAVAILABLE when the journal cannot be replayed
      */
     public void catchUp() throws ProtoException {
         // trace: unrelated: a start's or the keeper's replay, which no request causes
@@ -526,17 +635,17 @@ public final class RecordStore {
 
     /** {@link #catchUp()} for the write whose {@code traceId} found the store out of sync. */
     private void catchUp(String traceId) throws ProtoException {
-        if (!isSequencer() || inSync) {
+        if (!isSequencer() || inSync()) {
             return;
         }
         gate.writeLock().lock();
         try {
-            if (!isSequencer() || inSync) {
+            if (!isSequencer() || inSync()) {
                 return;
             }
             replayLocked(traceId);
         } finally {
-            gate.writeLock().unlock();
+            releaseExclusive();
         }
     }
 
@@ -544,8 +653,11 @@ public final class RecordStore {
         long applied = meta.getOrDefault(APPLIED_SEQ, 0L);
         long lastRevision = meta.getOrDefault(LAST_REVISION, 0L);
         boolean fresh = applied == 0 && !hasReplayed();
+        // A log that rebuilds replaces every logged row from itself, whatever was applied.
+        boolean rebuild = redo.rebuildsOnReplay();
+        inSync = false;
         redo.reset();
-        Replay r = new Replay(applied, fresh);
+        Replay r = new Replay(rebuild ? 0 : applied, fresh, rebuild);
         long started = System.currentTimeMillis();
         try {
             if (localIndex == null) {
@@ -565,7 +677,7 @@ public final class RecordStore {
             r.end();
         } catch (RuntimeException e) {
             throw new ProtoException(ProtoException.UNAVAILABLE,
-                    "replaying the tenant from the redo service failed: " + e.getMessage(), e);
+                    "replaying the tenant from the journal failed: " + e.getMessage(), e);
         }
         synchronized (order) {
             nextSeq = r.lastSeq + 1;
@@ -576,7 +688,7 @@ public final class RecordStore {
             // Warm replay may retain unlogged rows. Only a cold start,
             // which loses those rows, takes the marker above the reserved
             // range. Keep that marker on retries before the next write.
-            if (localIndex != null && revisionFloor > 0 && (fresh || recoveredThrough > revisionFloor)) {
+            if (localJournal && revisionFloor > 0 && (fresh || recoveredThrough > revisionFloor)) {
                 nextRevision++;
             }
             nextTicket = 0;
@@ -586,6 +698,11 @@ public final class RecordStore {
             ackedClockFloor = r.clockFloor;
         }
         startClock(r.clockFloor);
+        // Published again before the store serves: stratum.meta may have lost it. A failure fails the replay,
+        // like the stratum.meta writes below.
+        if (r.clockFloor > 0) {
+            raiseMetaFloor(r.clockFloor);
+        }
         meta.set(APPLIED_SEQ, r.lastSeq);
         // Keep the derived snapshot marker out of the durable high-water
         // calculation. Replaying the same journal must yield the same marker.
@@ -594,7 +711,7 @@ public final class RecordStore {
         recoveredThrough = nextRevision - 1;
         readable = true;
         inSync = true;
-        log.info("replayed the tenant from the redo service in {} ms: log at seq {}, {} operation(s) applied"
+        log.info("replayed the tenant from the journal in {} ms: log at seq {}, {} operation(s) applied"
                         + " (store had applied seq {}), next revision {}",
                 System.currentTimeMillis() - started, r.lastSeq, r.appliedOps, applied, nextRevision);
     }
@@ -603,6 +720,7 @@ public final class RecordStore {
     private final class Replay {
         final long applied;
         final boolean fresh;
+        final boolean rebuild;
         long lastSeq;
         long maxRevision;
         long clockFloor;
@@ -611,9 +729,13 @@ public final class RecordStore {
         boolean resync;
         final Map<String, Set<String>> snapshotKeys = new HashMap<>();
 
-        Replay(long applied, boolean fresh) {
+        Replay(long applied, boolean fresh, boolean rebuild) {
             this.applied = applied;
             this.fresh = fresh;
+            this.rebuild = rebuild;
+            // A rebuilding log reconciles the maps at every replay, even on a member that has not replayed
+            // before and finds the store's place gone: rows may survive in partitions the place did not.
+            this.resync = rebuild;
             this.lastSeq = applied;
         }
 
@@ -643,7 +765,7 @@ public final class RecordStore {
 
         void end() {
             endSnapshot();
-            if (resync && !fresh) {
+            if (resync && (rebuild || !fresh)) {
                 // The rows were rebuilt underneath any open watch: end them all, on
                 // every member, so each re-watches from a snapshot.
                 changes.publish(new ChangeFeed.Committed(List.of(), true));
@@ -659,7 +781,7 @@ public final class RecordStore {
                 return;
             }
             inSnapshot = false;
-            if (!resync || fresh) {
+            if (!resync || (fresh && !rebuild)) {
                 return;
             }
             // A whole-type operation: the map locks, the rare case they exist for.
@@ -679,6 +801,7 @@ public final class RecordStore {
                         if (!keep.contains(k)) {
                             map(t).delete(k);
                             revisions.delete(name + '\u0000' + k);
+                            stamps.delete(name + '\u0000' + k);
                         }
                     }
                 }
@@ -712,9 +835,10 @@ public final class RecordStore {
                 if (c.getOp() == RedoOp.REDO_OP_DELETE) {
                     Message old = map(t).remove(id.mapKey());
                     revisions.delete(revisionKey(id));
+                    stamps.delete(revisionKey(id));
                     if (old != null && t.hasDeletionGrace() && t.isDeleted(old)) {
-                        // A soft deletion's stamp is not in the map, so whether its row
-                        // has expired is unknown: reset rather than hand its bytes on (D5).
+                        // A replay does not know whether a soft deletion it removes had
+                        // expired: reset rather than hand its bytes on (D5).
                         reset = true;
                     } else if (old != null) {
                         out.add(new ChangeFeed.Change(t.fullName(), id.mapKey(), ChangeFeed.Kind.DELETE,
@@ -729,11 +853,12 @@ public final class RecordStore {
                     try {
                         row = t.parse(c.getValue());
                     } catch (InvalidProtocolBufferException ex) {
-                        throw new IllegalStateException("redo entry seq " + e.getSeq() + " holds a "
+                        throw new IllegalStateException("journal entry seq " + e.getSeq() + " holds a "
                                 + t.fullName() + " that does not parse", ex);
                     }
                     Message old = map(t).put(id.mapKey(), row);
                     revisions.set(revisionKey(id), c.getRevision());
+                    keepStamp(revisionKey(id), c.getDeletedAtMs());
                     out.add(new ChangeFeed.Change(t.fullName(), id.mapKey(),
                             old == null ? ChangeFeed.Kind.ADD : ChangeFeed.Kind.MODIFY,
                             t.namespaceOf(row), c.getValue().toByteArray(), c.getRevision(),
@@ -753,7 +878,7 @@ public final class RecordStore {
 
     /**
      * Applies an operation (one write, or an Apply of several), all or nothing,
-     * once the redo has acked it. Runs on the sequencer; any other member
+     * once the journal has acked it. Runs on the sequencer; any other member
      * forwards it.
      */
     public Query.RecordApplyResponse apply(Query.RecordApplyRequest request) throws ProtoException {
@@ -809,22 +934,25 @@ public final class RecordStore {
             entries.add(op.entry);
             owed = higher(higher(owed, op.durability), op.type.durability());
         }
-        if (localIndex != null && owed == Durability.DURABILITY_REMOTE) {
-            throw new ProtoException(ProtoException.FAILED_PRECONDITION, "local journal has no second site");
+        // No log Stratum writes has a second site: REMOTE is refused before it
+        // takes a seq or a revision, and the store stays in sync.
+        if (owed == Durability.DURABILITY_REMOTE) {
+            throw new ProtoException(ProtoException.FAILED_PRECONDITION,
+                    "REMOTE durability is not supported: the local journal has no second site");
         }
 
         catchUp(traceId);
         gate.readLock().lock();
         try {
-            if (!inSync || !isSequencer()) {
+            if (!inSync() || !isSequencer()) {
                 throw new ProtoException(ProtoException.UNAVAILABLE,
-                        "the record store is not in sync with the redo service; retry");
+                        "the record store is not in sync with its journal; retry");
             }
             try (EntryLocks.Hold held = locks.lockEntries(entries)) {
                 return commit(ops, owed, traceId);
             }
         } finally {
-            gate.readLock().unlock();
+            releaseShared();
         }
     }
 
@@ -858,6 +986,9 @@ public final class RecordStore {
         boolean logged = owed != Durability.DURABILITY_MEMORY;
         // A MEMORY write is not appended, but a floor it needs raised is, at LOCAL.
         Durability appendedAt = logged ? owed : Durability.DURABILITY_LOCAL;
+        if (logged) {
+            redo.admit(bound(ops, appendedAt, traceId));
+        }
         boolean appended;
         long ticket;
         long seq = 0;
@@ -869,12 +1000,12 @@ public final class RecordStore {
         List<RedoChange> redoChanges = new ArrayList<>(ops.size());
         synchronized (order) {
             long now = 0;
-            if (localIndex != null) {
+            if (localJournal) {
                 // The write's time (D5), read in ticket order: a write that takes its turn
                 // after a read hid a row reads at least that read's time, so it cannot
-                // bring the row back. Only the local sequencer stamps or expires anything:
-                // on the remote redo path (localIndex == null) nothing is stamped, so
-                // nothing expires there; that path goes away with Redo.
+                // bring the row back. Only a sequencer over a journal stamps or expires
+                // anything: over the in-memory test log nothing is stamped, so nothing
+                // expires there.
                 now = clock();
             }
             for (int i = 0; i < ops.size(); i++) {
@@ -886,7 +1017,7 @@ public final class RecordStore {
                 // from a wait for or an append of the floor.
                 boolean foreign = row != null && !op.namespace.isEmpty()
                         && !op.namespace.equals(op.type.namespaceOf(row.row));
-                if (localIndex != null && deadline > 0 && now >= deadline && !foreign) {
+                if (localJournal && deadline > 0 && now >= deadline && !foreign) {
                     // A hidden row takes no write before it is purged: no undelete and no
                     // rewrite. Decided before the op's own condition, so no other answer
                     // describes the hidden row. The refusal reveals the expiry, so it
@@ -901,7 +1032,7 @@ public final class RecordStore {
                     check(op, row == null ? null : row.row, i, ops.size());
                     checkUnchanged(op, row, i, ops.size());
                 }
-                if (localIndex != null && op.type.durability() != Durability.DURABILITY_MEMORY
+                if (localJournal && op.type.durability() != Durability.DURABILITY_MEMORY
                             && op.item != null && op.type.isDeleted(op.item)) {
                     // Neither a caller's updated_at nor a retried flagged PUT can extend
                     // retention. applyHere refuses an entry named twice, so `row` is this
@@ -943,7 +1074,7 @@ public final class RecordStore {
             // appended alone only for a decision that needs it. Every append before
             // this turn's is acked by the time this one answers, so the journal then
             // holds at least floorAtTurn.
-            if (localIndex != null && now > appendedClockFloor
+            if (localJournal && now > appendedClockFloor
                     && (!toAppend.isEmpty() || holdTime > appendedClockFloor)) {
                 appendedClockFloor = now;
                 toAppend.add(RedoChange.newBuilder()
@@ -995,6 +1126,7 @@ public final class RecordStore {
                     meta.set(APPLIED_SEQ, seq);
                 }
                 ackedClockFloor = Math.max(ackedClockFloor, floorAtTurn);
+                oweClockFloor();
                 throw expired;
             }
             if (localIndex != null && logged) {
@@ -1017,12 +1149,16 @@ public final class RecordStore {
                     Stored old = current.get(i);
                     map(op.type).delete(key);
                     revisions.delete(revisionKey(op.entry));
+                    stamps.delete(revisionKey(op.entry));
                     out.add(new ChangeFeed.Change(op.type.fullName(), key, ChangeFeed.Kind.DELETE,
                             op.type.namespaceOf(old.row), old.row.toByteArray(), revision,
                             op.type.deletionDeadline(old.row, old.deletedAtMs)));
                 } else {
                     map(op.type).set(key, op.item);
                     revisions.set(revisionKey(op.entry), revision);
+                    if (logged) {
+                        keepStamp(revisionKey(op.entry), deletedAt[i]);
+                    }
                     out.add(new ChangeFeed.Change(op.type.fullName(), key,
                             current.get(i) == null ? ChangeFeed.Kind.ADD : ChangeFeed.Kind.MODIFY,
                             op.namespace, op.item.toByteArray(), revision,
@@ -1036,6 +1172,9 @@ public final class RecordStore {
                 meta.set(APPLIED_SEQ, seq);
             }
             ackedClockFloor = Math.max(ackedClockFloor, floorAtTurn);
+            if (holdTime > 0) {
+                oweClockFloor();
+            }
             if (!ops.isEmpty()) {
                 meta.set(LAST_REVISION, firstRevision + ops.size() - 1);
                 changes.publish(new ChangeFeed.Committed(out));
@@ -1081,9 +1220,10 @@ public final class RecordStore {
      */
     private void holdTime(long deadline, String traceId) throws ProtoException {
         if (deadline <= ackedClockFloor) {
+            oweClockFloor();
             return;
         }
-        if (!inSync || !isSequencer()) {
+        if (!inSync() || !isSequencer()) {
             throw new ProtoException(ProtoException.UNAVAILABLE,
                     "the record store is not in sync with its journal; retry");
         }
@@ -1091,11 +1231,140 @@ public final class RecordStore {
     }
 
     /**
+     * A hiding answer relies on a deadline the acked floor covers: the floor is published before the answer
+     * goes out ({@link #publishClockFloor}), at once, or by a thread holding the gate at its outermost release
+     * ({@link #settleOwedFloor}). Throws UNAVAILABLE, in place of the answer, if it cannot be.
+     */
+    private void oweClockFloor() {
+        if (holdsGate()) {
+            owedHere.get()[0] = true;
+        } else {
+            publishClockFloor();
+        }
+    }
+
+    private boolean holdsGate() {
+        return gate.getReadHoldCount() > 0 || gate.isWriteLockedByCurrentThread();
+    }
+
+    /** Releases a shared hold of the gate, then publishes a floor owed under it ({@link #settleOwedFloor}). */
+    private void releaseShared() {
+        gate.readLock().unlock();
+        settleOwedFloor();
+    }
+
+    /** Releases the exclusive gate, then publishes a floor owed under it ({@link #settleOwedFloor}). */
+    private void releaseExclusive() {
+        gate.writeLock().unlock();
+        settleOwedFloor();
+    }
+
+    /**
+     * Once this thread holds no part of the gate, publishes the floor a hiding answer it gives owes
+     * ({@link #oweClockFloor}), before that answer goes out. A thread that hid nothing makes no call.
+     */
+    private void settleOwedFloor() {
+        if (holdsGate()) {
+            return;
+        }
+        boolean[] owed = owedHere.get();
+        if (owed[0]) {
+            owed[0] = false;
+            publishClockFloor();
+        }
+    }
+
+    /**
+     * Raises {@value #CLOCK_FLOOR} to the acked clock floor, which covers every deadline a hiding answer here
+     * relies on: another member's time is floored there, so it no longer shows a row hidden by it (D5). Only
+     * the acked floor is ever published. It reads {@value #CLOCK_FLOOR} every time, so a floor the map lost is
+     * published again. Never called holding the gate. Throws UNAVAILABLE if {@value #CLOCK_FLOOR} refuses:
+     * the hiding answer then fails in its place, and its retry publishes again.
+     */
+    private void publishClockFloor() {
+        try {
+            raiseMetaFloor(ackedClockFloor);
+        } catch (RuntimeException x) {
+            throw new ProtoException(ProtoException.UNAVAILABLE, "the clock floor that hides a row could not be"
+                    + " published to " + META_MAP + "; retry", x);
+        }
+    }
+
+    /** Raises {@value #CLOCK_FLOOR} to at least {@code floor}; it never lowers it. */
+    private void raiseMetaFloor(long floor) {
+        while (true) {
+            Long current = meta.get(CLOCK_FLOOR);
+            if (current != null && current >= floor) {
+                return;
+            }
+            if (current == null ? meta.putIfAbsent(CLOCK_FLOOR, floor) == null
+                    : meta.replace(CLOCK_FLOOR, current, floor)) {
+                return;
+            }
+        }
+    }
+
+    /** The highest clock floor this member knows the journal holds. */
+    private long journalClockFloor() {
+        long known = ackedClockFloor;
+        if (!isSequencer()) {
+            Long published = meta.get(CLOCK_FLOOR);
+            if (published != null) {
+                known = Math.max(known, published);
+            }
+        }
+        return known;
+    }
+
+    /**
+     * The latest time, at most {@code deadline}, that the sequencer's time has
+     * reached and the journal's clock floor holds: a row whose deadline is at most
+     * the answer may be hidden, and stays hidden across any restart or reign (D5).
+     * The sequencer's time decides, since only it is journalled: another member
+     * asks the sequencer. The caller may hold the gate shared (a watch's snapshot
+     * does), never exclusively.
+     */
+    long holdUpTo(long deadline, String traceId) throws ProtoException {
+        if (deadline <= ackedClockFloor) {
+            // A floor that rode on a write, or that this member acked as an earlier sequencer, may not be
+            // published yet; another member's time needs it.
+            oweClockFloor();
+            return deadline;
+        }
+        if (isSequencer()) {
+            // Only the acked floor holds a deadline here: an appended one may still be refused.
+            return holdUpToHere(deadline, traceId);
+        }
+        Long published = meta.get(CLOCK_FLOOR);
+        if (published != null && deadline <= published) {
+            return deadline;
+        }
+        byte[] reply = forward(SequencerCall.hold(deadline, traceId));
+        try {
+            return RedoChange.parseFrom(reply).getDeletedAtMs();
+        } catch (InvalidProtocolBufferException e) {
+            throw new ProtoException(ProtoException.INTERNAL, "sequencer reply: " + e.getMessage(), e);
+        }
+    }
+
+    private long holdUpToHere(long deadline, String traceId) throws ProtoException {
+        gate.readLock().lock();
+        try {
+            requireReadable();
+            long held = Math.min(clock(), deadline);
+            holdTime(held, traceId);
+            return held;
+        } finally {
+            releaseShared();
+        }
+    }
+
+    /**
      * {@link #holdTime} for the change feed, before a watch end or a history cut acts on
      * {@code deadline}: those hide a row too, so the journal must keep the time they decided by.
-     * Throws when the floor is not known to be kept: this member cannot append it (not the
-     * sequencer, or not in sync), or the calling thread was interrupted while it waited. The feed
-     * then ends the watch without saying why.
+     * Throws when the floor is not known to be kept: the sequencer cannot append it (it is not
+     * in sync, or cannot be reached), the sequencer's time has not reached the deadline, or the
+     * calling thread was interrupted while it waited. The feed then ends the watch without saying why.
      *
      * <p>The append runs on {@link #feedHolds}, not on the caller: the feed's caller is the watch
      * runtime's drain thread, which the runtime interrupts when the last watcher leaves, and an
@@ -1104,27 +1373,30 @@ public final class RecordStore {
      * recovery. An interrupted drain stops waiting; the append still completes. Holds queue on that
      * one thread.
      *
-     * <p>The caller must not hold the gate: the append takes it on {@link #feedHolds}, behind any
+     * <p>A deadline the acked floor covers needs no append. The floor is still published before the watch
+     * acts on it, on {@link #floorPublisher} (the drain makes no Hazelcast call), or, if the caller holds the
+     * gate, at the gate's release; if it cannot be, the watch ends without saying why.
+     *
+     * <p>Otherwise the caller must not hold the gate: the append takes it on {@link #feedHolds}, behind any
      * replay queued for it, and that replay would wait for the caller. Such a call is refused.
      */
     private void holdExpiry(long deadline) {
         if (deadline <= ackedClockFloor) {
+            if (holdsGate()) {
+                oweClockFloor();
+            } else {
+                awaitFloorPublished();
+            }
             return;
         }
-        if (gate.getReadHoldCount() > 0 || gate.isWriteLockedByCurrentThread()) {
+        if (holdsGate()) {
             throw new IllegalStateException("the feed's floor wait was called holding the store's gate");
         }
         Future<?> held = feedHolds.submit(() -> {
-            if (localIndex != null) {
-                gate.readLock().lock();
-            }
-            try {
-                // trace: unrelated: a watch's feed carries no request's trace_id to the store
-                holdTime(deadline, "");
-            } finally {
-                if (localIndex != null) {
-                    gate.readLock().unlock();
-                }
+            // trace: unrelated: a watch's feed carries no request's trace_id to the store
+            if (holdUpTo(deadline, "") < deadline) {
+                throw new ProtoException(ProtoException.UNAVAILABLE,
+                        "the sequencer's time has not reached this change's deadline");
             }
         });
         try {
@@ -1136,6 +1408,54 @@ public final class RecordStore {
             throw e.getCause() instanceof RuntimeException r ? r
                     : new ProtoException(ProtoException.INTERNAL, "the journal's floor append failed", e.getCause());
         }
+    }
+
+    /** Waits for {@link #publishClockFloor} on {@link #floorPublisher}; an interrupt stops the wait. */
+    private void awaitFloorPublished() {
+        Future<?> published = floorPublisher.submit(this::publishClockFloor);
+        try {
+            published.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ProtoException(ProtoException.CANCELLED, "watch closed while the clock floor was published");
+        } catch (ExecutionException e) {
+            throw e.getCause() instanceof RuntimeException r ? r
+                    : new ProtoException(ProtoException.INTERNAL, "publishing the clock floor failed", e.getCause());
+        }
+    }
+
+    /** Keeps a soft deletion's stamp with its row; a live row keeps none. */
+    private void keepStamp(String revisionKey, long stampMs) {
+        if (stampMs > 0) {
+            stamps.set(revisionKey, stampMs);
+        } else {
+            stamps.delete(revisionKey);
+        }
+    }
+
+    /**
+     * The largest append {@code ops} could become: every seq, revision and
+     * deletion stamp at their largest, a revision floor entry and a clock floor
+     * entry. {@link RedoLog#admit} refuses the write on it before it takes a seq.
+     */
+    private static RedoAppend bound(List<WriteOp> ops, Durability at, String traceId) {
+        RedoAppend.Builder b = RedoAppend.newBuilder().setSeq(Long.MAX_VALUE).setDurability(at).setTraceId(traceId);
+        for (int i = 0; i < ops.size(); i++) {
+            WriteOp op = ops.get(i);
+            RedoChange.Builder c = RedoChange.newBuilder().setRecordType(op.type.fullName()).setKey(op.entry.key())
+                    .setRevision(Long.MAX_VALUE);
+            if (op.kind == WriteOp.Kind.DELETE) {
+                c.setOp(RedoOp.REDO_OP_DELETE);
+            } else {
+                c.setOp(RedoOp.REDO_OP_PUT).setValue(op.item.toByteString()).setDeletedAtMs(Long.MAX_VALUE);
+            }
+            b.addChanges(c);
+        }
+        b.addChanges(RedoChange.newBuilder().setRecordType(REVISION_FLOOR_TYPE).setKey(REVISION_FLOOR_KEY)
+                .setOp(RedoOp.REDO_OP_PUT).setRevision(Long.MAX_VALUE));
+        b.addChanges(RedoChange.newBuilder().setRecordType(CLOCK_FLOOR_TYPE).setKey(CLOCK_FLOOR_KEY)
+                .setOp(RedoOp.REDO_OP_PUT).setDeletedAtMs(Long.MAX_VALUE));
+        return b.build();
     }
 
     // Called with the entry locked. A conditional write must observe the same
@@ -1158,7 +1478,9 @@ public final class RecordStore {
                 return null;
             }
             Long revision = needRevision ? revisions.get(revisionKey(id)) : null;
-            return new Stored(cached, revision == null ? 0L : revision, 0);
+            Long stamp = localJournal && type.durability() != Durability.DURABILITY_MEMORY
+                    ? stamps.get(revisionKey(id)) : null;
+            return new Stored(cached, revision == null ? 0L : revision, stamp == null ? 0L : stamp);
         }
         Stored durable = indexedRow(type, key);
         String revisionKey = revisionKey(id);
@@ -1236,16 +1558,11 @@ public final class RecordStore {
         Throwable cause = e instanceof ExecutionException && e.getCause() != null ? e.getCause() : e;
         if (e instanceof TimeoutException) {
             return new ProtoException(ProtoException.UNAVAILABLE,
-                    "the redo service did not ack the write at " + owed + " in time; it was not applied", e);
+                    "the journal did not ack the write at " + owed + " in time; it was not applied", e);
         }
         Status s = cause instanceof StatusRuntimeException ? ((StatusRuntimeException) cause).getStatus() : null;
         String why = s != null ? s.getCode() + ": " + s.getDescription() : String.valueOf(cause.getMessage());
-        int code = ProtoException.UNAVAILABLE;
-        if (s != null && s.getCode() == Status.Code.FAILED_PRECONDITION && owed == Durability.DURABILITY_REMOTE) {
-            // Today's redo has no second site and refuses REMOTE outright.
-            code = ProtoException.FAILED_PRECONDITION;
-        }
-        return new ProtoException(code, "the redo service did not ack the write at " + owed
+        return new ProtoException(ProtoException.UNAVAILABLE, "the journal did not ack the write at " + owed
                 + " (seq " + seq + "): " + why + "; it was not applied", cause);
     }
 
@@ -1320,7 +1637,9 @@ public final class RecordStore {
             throw new ProtoException(ProtoException.INVALID_ARGUMENT, "unknown record type " + type);
         }
         EntryId id = new EntryId(type, key);
-        if (localIndex != null) {
+        // Under a journal a Get may append the clock floor (holdTime), which needs the gate,
+        // taken before the entry's lock as a write takes it.
+        if (localJournal) {
             gate.readLock().lock();
         }
         try (EntryLocks.Hold held = locks.lockEntries(List.of(id))) {
@@ -1347,8 +1666,8 @@ public final class RecordStore {
             }
             return current;
         } finally {
-            if (localIndex != null) {
-                gate.readLock().unlock();
+            if (localJournal) {
+                releaseShared();
             }
         }
     }
@@ -1389,18 +1708,27 @@ public final class RecordStore {
      * so the rate trades one against the other. A new journal has no floor, so
      * its first reading is believed. The monotonic clock does not count a
      * suspended host, so a jump after a suspend is caught up the same way.
+     *
+     * <p>Only the sequencer's time is journalled. Another member's time is also
+     * floored at {@value #CLOCK_FLOOR}, which the sequencer publishes before it
+     * answers anything that hides a row, so no member shows a row that was hidden;
+     * which rows such a member hides is still the sequencer's to decide
+     * ({@link #holdUpTo}).
      */
     private long clock() {
         long now = nowMs.getAsLong();
         if (now <= 0) {
             throw new ProtoException(ProtoException.UNAVAILABLE, "invalid store deletion clock");
         }
+        // Another member's time is never behind a floor the sequencer hid a row by.
+        long journal = isSequencer() ? 0 : journalClockFloor();
         synchronized (clockLock) {
             long mono = monoMs.getAsLong();
             if (!clockStarted) {
-                startAt(now, mono);
+                startAt(Math.max(now, journal), mono);
                 return clockFloor;
             }
+            clockFloor = Math.max(clockFloor, journal);
             long elapsed = Math.max(0, mono - lastMono);
             lastMono = mono;
             slack = Math.min(100 * clockMaxForwardMs, slack + elapsed * clockCatchUpPercent);
@@ -1495,14 +1823,22 @@ public final class RecordStore {
         private final String namespace;
         /** A point read or single write's trace_id; an Apply carries its own. */
         private final String traceId;
+        /** For {@link #hold}: the deadline to hold the clock floor up to; 0 for any other call. */
+        private final long holdUpTo;
         private transient HazelcastInstance hz;
 
         private SequencerCall(boolean isApply, byte[] payload, String namespace, String traceId, WriteOp.Forwarded write) {
+            this(isApply, payload, namespace, traceId, write, 0);
+        }
+
+        private SequencerCall(boolean isApply, byte[] payload, String namespace, String traceId, WriteOp.Forwarded write,
+                              long holdUpTo) {
             this.isApply = isApply;
             this.payload = payload;
             this.write = write;
             this.namespace = namespace;
             this.traceId = traceId;
+            this.holdUpTo = holdUpTo;
         }
 
         static SequencerCall apply(Query.RecordApplyRequest request) {
@@ -1517,6 +1853,12 @@ public final class RecordStore {
         static SequencerCall get(String type, RedoKey key, String namespace, String traceId) {
             byte[] entry = RedoChange.newBuilder().setRecordType(type).setKey(key).build().toByteArray();
             return new SequencerCall(false, entry, namespace, traceId, null);
+        }
+
+        /** {@link #holdUpTo} on the sequencer; it answers the time it held in {@code deleted_at_ms}. */
+        static SequencerCall hold(long deadline, String traceId) {
+            // An older sequencer sees a Get of no type and refuses it.
+            return new SequencerCall(false, new byte[0], "", traceId, null, deadline);
         }
 
         @Override
@@ -1537,6 +1879,10 @@ public final class RecordStore {
                 }
                 if (isApply) {
                     return new Reply(store.applyHere(Query.RecordApplyRequest.parseFrom(payload)).toByteArray(), 0, null);
+                }
+                if (holdUpTo > 0) {
+                    long held = store.holdUpToHere(holdUpTo, traceId);
+                    return new Reply(RedoChange.newBuilder().setDeletedAtMs(held).build().toByteArray(), 0, null);
                 }
                 RedoChange c = RedoChange.parseFrom(payload);
                 Stored s = store.getHere(c.getRecordType(), c.getKey(), namespace, traceId);
@@ -1563,7 +1909,7 @@ public final class RecordStore {
         public void onMessage(com.hazelcast.topic.Message<ChangeFeed.Committed> m) {
             ChangeFeed.Committed op = m.getMessageObject();
             if (op.reset) {
-                feed.endAll("the record store was rebuilt from the redo service; watch again");
+                feed.endAll("the record store was rebuilt from its journal; watch again");
             } else {
                 feed.deliver(op);
             }
@@ -1605,6 +1951,7 @@ public final class RecordStore {
         feed.endAll("the record store is shutting down");
         // Not shutdownNow: an interrupt would close the journal's channel mid-append.
         feedHolds.shutdown();
+        floorPublisher.shutdown();
         try {
             if (localIndex != null) {
                 gate.writeLock().lock();
@@ -1632,6 +1979,6 @@ public final class RecordStore {
      * on a member that is not the sequencer.
      */
     public boolean inSync() {
-        return inSync;
+        return inSync && !redo.wantsReplay();
     }
 }

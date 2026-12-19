@@ -5,8 +5,10 @@
 # that release's checksums.txt: the build fails on any other binary. To move it,
 # change the version and both checksums together.
 
-# Stratum holds no durable state (the redo service is its durability), so the
-# image has no volume.
+# Stratum's durable state is its tenant's journal, on a persistent volume the
+# operator mounts at Config.local_journal.disk_dir (docs/DURABILITY.md). The
+# image declares no volume and has no such directory: a pod without the mount
+# refuses to start rather than journal to its own filesystem.
 
 ARG LAUNCHER_VERSION=v0.1.1
 ARG LAUNCHER_SHA256_amd64=f1c6685461b798eb5fc438e87db1012afccef77256d40bd8879078881a6c1a88
@@ -42,7 +44,7 @@ LABEL org.opencontainers.image.created="${BUILD_DATE}" \
       org.opencontainers.image.revision="${VCS_REF}" \
       org.opencontainers.image.vendor="tacplus-dev" \
       org.opencontainers.image.title="stratum" \
-      org.opencontainers.image.description="Per-tenant, in-memory record store (Hazelcast); durability through the redo service"
+      org.opencontainers.image.description="Per-tenant, in-memory record store (Hazelcast); durability through a journal on the tenant's volume"
 
 COPY server/target/stratum.jar /app/stratum.jar
 

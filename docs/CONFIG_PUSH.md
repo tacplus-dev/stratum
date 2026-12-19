@@ -62,8 +62,8 @@ only direct callers are admitted. The fleet pipeline never seeds tenant settings
 
 Stratum serves the record and tacplus generates the feed and publisher.
 
-- Stratum appends each write to the redo service and waits for its ack at the requested durability before
-  applying it (docs/DURABILITY.md). It replays the tenant’s writes on restart.
+- Stratum appends each write to the tenant's journal and waits for it to be forced at the requested
+  durability before applying it (docs/DURABILITY.md). It replays the tenant’s writes on restart.
 - Stratum's codegen discovers `TenantSliceRecord` in `sys/configpush.proto` through the store's
   `config_push` declaration. It generates the S2S reads and watch over the same table that SliceWriter updates.
 - The generated ServiceManager holds a `ConfigPushPublisher` whose owners are every service the registry gives

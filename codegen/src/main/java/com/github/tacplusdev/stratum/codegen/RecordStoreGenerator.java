@@ -62,7 +62,7 @@ public final class RecordStoreGenerator {
         w.println(" * The record maps, typed: one IMap per record type, keyed by the record key");
         w.println(" * (an integer key in decimal). Read-only to everything but the store's write");
         w.println(" * path (com.github.tacplusdev.stratum.store.RecordStore), which writes the same");
-        w.println(" * maps by name once the redo service has acked each write.");
+        w.println(" * maps by name once the journal has acked each write.");
         w.println(" */");
         w.println("public final class " + STORES_CLASS + " {");
         w.println();

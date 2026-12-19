@@ -27,17 +27,18 @@ import org.slf4j.LoggerFactory;
 import com.github.tacplusdev.stratum.StratumRecordTypes;
 import com.github.tacplusdev.stratum.model.chassis.spiffe.Spiffe;
 import com.github.tacplusdev.stratum.store.RecordStore;
+import com.github.tacplusdev.stratum.store.ReplicatedJournal;
 
 /**
  * The Hazelcast config of a tenant's record store.
  *
  * <p>Every member is the same: it holds partitions (primaries and backups) of
  * every record map and answers queries over them. Memory is availability, not
- * durability (the redo service is durability, see {@link RecordStore}), so there
- * are no member roles, no volumes, no quorum of durable copies and no idle
+ * durability (every member's journal is durability, see {@link RecordStore}
+ * and {@link ReplicatedJournal}), so there are no member roles and no idle
  * clock: each tenant's dataset stays resident, and the memory request is sized
- * for it. A single member is allowed; it trades availability (a restart is
- * downtime until the replay finishes), never an acked write.
+ * for it. A tenant runs as many members as it has seed members (3 in
+ * production), each journalling every logged write to its own volume.
  */
 public final class StratumMapConfig {
 
@@ -46,7 +47,7 @@ public final class StratumMapConfig {
     /**
      * Synchronous in-memory backups per map, beyond the primary: how many members
      * may die at once without the cluster losing a row it would then have to
-     * replay from the redo.
+     * replay from the journal.
      */
     public static final int DEFAULT_BACKUP_COUNT = 1;
 
@@ -75,8 +76,11 @@ public final class StratumMapConfig {
     /** The record query plane's open result sets, shared by every member (see StratumRecordMaps). */
     public static final String RECORD_QUERIES_MAP = "stratum.record-queries";
 
-    /** Threads serving writes forwarded to the sequencer; each waits on a redo ack. */
+    /** Threads serving writes forwarded to the sequencer; each waits on a journal ack. */
     static final int SEQUENCER_THREADS = 64;
+
+    /** Threads serving the other members' journal calls; the sequencer sends each member one line at a time. */
+    static final int JOURNAL_THREADS = 4;
 
     /** Committed operations kept for members that read the change topic late. */
     static final int CHANGES_CAPACITY = 65536;
@@ -174,6 +178,7 @@ public final class StratumMapConfig {
             cfg.addMapConfig(new MapConfig(name).setBackupCount(backupCount).setAsyncBackupCount(0));
         }
         cfg.addMapConfig(new MapConfig(RecordStore.REVISIONS_MAP).setBackupCount(backupCount));
+        cfg.addMapConfig(new MapConfig(RecordStore.DELETED_AT_MAP).setBackupCount(backupCount));
         cfg.addMapConfig(new MapConfig(RecordStore.META_MAP).setBackupCount(backupCount));
         cfg.addMapConfig(new MapConfig(RECORD_QUERIES_MAP).setBackupCount(backupCount));
 
@@ -183,6 +188,7 @@ public final class StratumMapConfig {
         cfg.addReliableTopicConfig(new ReliableTopicConfig(RecordStore.CHANGES_TOPIC)
                 .setTopicOverloadPolicy(TopicOverloadPolicy.DISCARD_OLDEST));
         cfg.addExecutorConfig(new ExecutorConfig(RecordStore.SEQUENCER_EXECUTOR, SEQUENCER_THREADS));
+        cfg.addExecutorConfig(new ExecutorConfig(ReplicatedJournal.EXECUTOR, JOURNAL_THREADS));
 
         log.info("stratum cluster {}: bound to {}, known as {}, other members {}", cfg.getClusterName(),
                 network.bind(), network.advertised(), network.peers());

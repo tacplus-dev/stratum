@@ -16,7 +16,7 @@ import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.Redo
  *
  * <p>The order is the platform's, not this class's choice: the generated
  * wrapper refuses an {@code Apply} whose ops are in any other order, and the
- * redo log keeps an operation's changes in it. Every multi-entry lock in the
+ * journal keeps an operation's changes in it. Every multi-entry lock in the
  * store is taken in this order, which is what makes two operations over the
  * same entries unable to deadlock each other.
  */

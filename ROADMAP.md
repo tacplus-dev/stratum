@@ -21,7 +21,7 @@ The platform's highest priority: the per-tenant, in-memory rebuild (#2), on the 
 - Inherited (looper#264): tacplus.yaml: declare fleet-built: true (a fleet builds stratum against its merged protos) (#76), the other half of tacplus-dev/tacplus#1038, which is approved; its approval came with it (looper#342). The looper, 2026-12-03.
 
 ## Later
-- Per-tenant, in-memory Stratum, durability through the redo service (#2), after tacplus#163 and redo#1
+- Per-tenant, in-memory Stratum (#2); durability is now the tenant's local journal on tacplus's diskstore, not the redo service (#87; Jody, 2026-12-18)
 - Release: tag v0.1.0 and publish the image (#3), after tacplus-dev/looper#12
 - Port SeaBeam stratum 864f70f2..6cb0d4fb (#5), after #3
 - Bump Bouncy Castle to 1.86 (#7), after #13
@@ -33,6 +33,6 @@ The platform's highest priority: the per-tenant, in-memory rebuild (#2), on the 
 - Multi-cluster (tacplus-dev/roadmap:items/multi-cluster.md, held)
 
 ## Not doing
-- Durable state in Stratum (volumes, redo log, checkpoint, disk index): durability is the redo service (decisions/stratum-per-tenant-2026-10-25.md)
+- A disk index, cold rows, eviction or tiering in 3.0: Stratum stays in memory, and its journal on each member's own volume is for durability and recovery only; those are the next generation (#87, #88; Jody, 2026-12-18). Superseded: "durable state in Stratum: durability is the redo service" (decisions/stratum-per-tenant-2026-10-25.md).
 - Ingest from the event bus: records are written through Stratum's own generated API; eventbus is no one's database (decisions/stratum-per-tenant-2026-10-25.md)
 - Replacing Hazelcast: Hazelcast stays in Stratum (decisions/platform-direction-2026-10-23.md)

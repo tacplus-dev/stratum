@@ -5,11 +5,14 @@ package com.github.tacplusdev.stratum;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 import org.slf4j.Logger;
@@ -22,8 +25,9 @@ import com.hazelcast.core.HazelcastInstance;
 
 import com.github.tacplusdev.stratum.hazelcast.MemberNetwork;
 import com.github.tacplusdev.stratum.hazelcast.StratumMapConfig;
-import com.github.tacplusdev.stratum.store.GrpcRedoLog;
+import com.github.tacplusdev.stratum.store.MemberJournal;
 import com.github.tacplusdev.stratum.store.RecordStore;
+import com.github.tacplusdev.stratum.store.ReplicatedJournal;
 import com.github.tacplusdev.stratum.store.TenantSliceWriter;
 import com.github.tacplusdev.stratum.model.s2sm.internal.grpc.servers.services.stratum.SliceWriter.SliceWriterHandler;
 import com.github.tacplusdev.stratum.model.s2sm.ServiceManager;
@@ -40,17 +44,34 @@ import com.github.tacplusdev.stratum.model.types.sys.x509.X509;
  * StratumHandler brings the tenant's record store up and wires it to the
  * generated record plane.
  *
- * <p>The store is built once, on the first config (or the plane's lazy init):
- * the Hazelcast member, the record store over the redo service's generated
- * client, and a keeper thread that replays the tenant from the redo whenever
- * this member is the sequencer and does not hold its place in the log — at
- * start, after it takes over from a sequencer that left, and after a write
- * whose ack never came. Until the first replay finishes the plane answers
- * UNAVAILABLE.
+ * <p>The store is built once, on the first config: this member's journal on
+ * its own volume ({@code local_journal}, required: stratum#87), bound to this
+ * instance's tenant, the Hazelcast member, the record store over the tenant's
+ * replicated journal (every member journals every logged write; a write is acked
+ * once {@code local_journal.min_durable_copies} members hold it), and a keeper
+ * thread that starts a reign whenever this member is the sequencer and out of
+ * sync: at start, after any membership change, and after a failed write. Until
+ * the first reign finishes the plane answers UNAVAILABLE. Every row stays
+ * resident in memory and every read is served from there; the journal is for
+ * durability and recovery only.
+ *
+ * <p>Readiness (stratum#102): the keeper also reports grpc.health.v1 service
+ * {@value #REIGN_HEALTH_SERVICE}, SERVING only while this member's journal holds
+ * the baseline of the reign the sequencer last completed and every line since
+ * ({@link ReplicatedJournal#ready}), through the generated ServiceManager's
+ * shared health manager, which the kubelet's probe port reads. {@code ""} keeps
+ * its meaning (the handler has started), so a startup probe does not wait for a
+ * reign. Until the first report the name answers NOT_FOUND, which the kubelet
+ * also treats as not ready.
+ *
+ * <p>The generated ServiceManager delivers the validated config before it
+ * builds any server, and a failed delivery aborts the start, so the plane's
+ * lazy init ({@link #recordStore}) only runs after a failed start, and it
+ * refuses too: the default config names no journal.
  *
  * <p>A later config never rebuilds the store: its rows are memory, and tearing
  * the member down would turn a config change into a replay. The ack timeout
- * applies at once; hazelcast_memory_mb at the next start.
+ * applies at once; hazelcast_memory_mb and local_journal at the next start.
  *
  * <p>The members to join are not in that Config, which is the same for every
  * tenant: they are this tenant's own StratumTenantConfig.seed_members, read from
@@ -60,8 +81,10 @@ public class StratumHandler extends StratumVServiceBase {
 
     private static final Logger log = LoggerFactory.getLogger(StratumHandler.class);
 
-    /** The longest the keeper waits between replay attempts while the redo is unreachable. */
+    /** The longest the keeper waits between replay attempts while the journal cannot be replayed. */
     private static final long MAX_REPLAY_BACKOFF_MS = 30_000;
+    /** The grpc.health.v1 service a member's readiness probe asks: SERVING while it is in sync with a completed reign. */
+    public static final String REIGN_HEALTH_SERVICE = "stratum.Reign";
 
     private final ServiceManager sm;
     private volatile Stratum.Config config;
@@ -71,6 +94,8 @@ public class StratumHandler extends StratumVServiceBase {
     // The forwards to the other members' ports, opened once: a retried start reuses them.
     private MemberNetwork network;
     private Thread keeper;
+    private MemberJournal memberJournal;
+    private ReplicatedJournal journal;
     private StratumRecordMaps recordMaps;
 
     public StratumHandler(ServiceManager sm) {
@@ -199,6 +224,34 @@ public class StratumHandler extends StratumVServiceBase {
         return members;
     }
 
+    /** {@code cfg}'s journal directory: local_journal is required, and its disk_dir absolute. */
+    static Path journalDir(Stratum.Config cfg) {
+        if (!cfg.hasLocalJournal()) {
+            throw new IllegalStateException("local_journal is required: Stratum persists its tenant only to a journal"
+                    + " on each member's own volume");
+        }
+        String dir = cfg.getLocalJournal().getDiskDir();
+        if (dir.isEmpty() || !Path.of(dir).isAbsolute()) {
+            throw new IllegalStateException("local_journal.disk_dir must be an absolute directory, not \"" + dir + "\"");
+        }
+        return Path.of(dir);
+    }
+
+    /**
+     * Opens this member's journal in {@code cfg.local_journal.disk_dir}, bound
+     * to {@code tenant} (stratum#87). Without local_journal there is nowhere to
+     * persist, so the store refuses to start; there is no redo service.
+     */
+    public static MemberJournal openJournal(Stratum.Config cfg, String tenant) {
+        Path dir = journalDir(cfg);
+        try {
+            return MemberJournal.open(dir, tenant, cfg.getLocalJournal().getMaxLineBytes());
+        } catch (IOException e) {
+            throw new UncheckedIOException("local_journal.disk_dir " + dir + ": cannot open this member's journal: "
+                    + e.getMessage(), e);
+        }
+    }
+
     /**
      * This tenant's TenantConfigs as kernel serves them to this instance: pinned to
      * its own tenant, projected to Stratum's slice. The generated watch may not have
@@ -260,58 +313,87 @@ public class StratumHandler extends StratumVServiceBase {
      * nobody holding it.
      */
     private synchronized void applyConfig(Stratum.Config cfg) {
-        if (cfg.hasLocalJournal()) {
-            throw new IllegalStateException("local_journal requires a Stratum build with local journal support");
-        }
         Duration ackTimeout = Duration.ofMillis(cfg.getWriteAckTimeoutMs());
         if (store != null) {
             store.setAckTimeout(ackTimeout);
+            journal.setTimeout(ackTimeout);
             this.config = cfg;
-            log.info("config: write_ack_timeout_ms={} (hazelcast_memory_mb={} applies at the next start)",
+            log.info("config: write_ack_timeout_ms={} (hazelcast_memory_mb={} and local_journal apply at the next start)",
                     cfg.getWriteAckTimeoutMs(), cfg.getHazelcastMemoryMb());
             return;
         }
-        log.info("config: hazelcast_memory_mb={}, write_ack_timeout_ms={}",
-                cfg.getHazelcastMemoryMb(), cfg.getWriteAckTimeoutMs());
+        log.info("config: hazelcast_memory_mb={}, write_ack_timeout_ms={}, local_journal.disk_dir={},"
+                        + " min_durable_copies={}", cfg.getHazelcastMemoryMb(), cfg.getWriteAckTimeoutMs(),
+                cfg.getLocalJournal().getDiskDir(), cfg.getLocalJournal().getMinDurableCopies());
+        journalDir(cfg);
         String tenant = tenant();
-        HazelcastInstance hz = Hazelcast.newHazelcastInstance(StratumMapConfig.build(tenant,
-                memberNetwork(tenant), StratumMapConfig.configuredBackupCount(), StratumMapConfig.configuredZone()));
+        MemberNetwork net = memberNetwork(tenant);
+        // The tenant's members are its seed members; W of them must hold each write.
+        int members = net.peers().size() + 1;
+        ReplicatedJournal.requireSupported(members, cfg.getLocalJournal().getMinDurableCopies());
+        // First, before the member joins: a missing, locked or foreign journal refuses the start.
+        MemberJournal own = openJournal(cfg, tenant);
+        HazelcastInstance hz = null;
         try {
-            RecordStore s = new RecordStore(hz, new StratumRecordTypes(),
-                    new GrpcRedoLog(sm.getGrpcClients().sys().redo()), ackTimeout,
+            var hzConfig = StratumMapConfig.build(tenant, net, StratumMapConfig.configuredBackupCount(),
+                    StratumMapConfig.configuredZone());
+            // The other members' journal calls reach this member's journal through it.
+            hzConfig.getUserContext().put(ReplicatedJournal.USER_CONTEXT_KEY, own);
+            hz = Hazelcast.newHazelcastInstance(hzConfig);
+            ReplicatedJournal replicated = new ReplicatedJournal(hz, own, members,
+                    cfg.getLocalJournal().getMinDurableCopies(), ackTimeout);
+            RecordStore s = new RecordStore(hz, new StratumRecordTypes(), replicated, ackTimeout,
                     Duration.ofMillis(cfg.getStoreClockMaxForwardMs()), cfg.getStoreClockCatchUpPercent());
             stores = new StratumStores(hz);
+            memberJournal = own;
+            journal = replicated;
             store = s;
             this.config = cfg;
-            keeper = new Thread(() -> keepInSync(s), "stratum-replay");
+            keeper = new Thread(() -> keepInSync(s, new ReignReadiness(replicated::ready,
+                    serving -> sm.setServiceServing(REIGN_HEALTH_SERVICE, serving))), "stratum-replay");
             keeper.setDaemon(true);
             keeper.start();
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
             // Nothing holds the member: take it out of the cluster rather than leave
-            // it owning partitions nobody can reach.
-            hz.shutdown();
+            // it owning partitions nobody can reach, and release the volume.
+            if (hz != null) {
+                try {
+                    hz.shutdown();
+                } catch (RuntimeException cleanup) {
+                    e.addSuppressed(cleanup);
+                }
+            }
+            try {
+                own.close();
+            } catch (RuntimeException cleanup) {
+                e.addSuppressed(cleanup);
+            }
             throw e;
         }
     }
 
     /**
      * Replays whenever this member is the sequencer and out of sync with the
-     * log, backing off while the redo is unreachable.
+     * journal, backing off while the journal cannot be replayed, and reports
+     * this member's readiness after every attempt and every second.
      */
-    private static void keepInSync(RecordStore s) {
+    private static void keepInSync(RecordStore s, ReignReadiness readiness) {
         long backoff = 1_000;
         while (!Thread.currentThread().isInterrupted()) {
             try {
+                readiness.report();
                 if (s.isSequencer() && !s.inSync()) {
                     // trace: unrelated: the keeper's replay is background work no request causes
                     s.catchUp();
+                    readiness.report();
                 }
                 backoff = 1_000;
                 Thread.sleep(1_000);
             } catch (InterruptedException e) {
                 return;
             } catch (RuntimeException e) {
-                log.warn("replay from the redo service failed, retrying in {} ms: {}", backoff, e.getMessage());
+                readiness.report();
+                log.warn("replay from the journal failed, retrying in {} ms: {}", backoff, e.getMessage());
                 try {
                     Thread.sleep(backoff);
                 } catch (InterruptedException ie) {
@@ -322,9 +404,43 @@ public class StratumHandler extends StratumVServiceBase {
         }
     }
 
+    /** Sets {@value #REIGN_HEALTH_SERVICE} on the ServiceManager's health manager when the journal's readiness changes. */
+    static final class ReignReadiness {
+        private final BooleanSupplier ready;
+        private final Consumer<Boolean> publish;
+        private Boolean reported;
+
+        ReignReadiness(BooleanSupplier ready, Consumer<Boolean> publish) {
+            this.ready = ready;
+            this.publish = publish;
+        }
+
+        /** Publishes a change; never throws, so the keeper that calls it keeps reigning. */
+        void report() {
+            boolean now;
+            try {
+                now = ready.getAsBoolean();
+            } catch (RuntimeException e) {
+                log.warn("{}: readiness unknown, reported not ready: {}", REIGN_HEALTH_SERVICE, e.getMessage());
+                now = false;
+            }
+            if (reported == null || reported != now) {
+                try {
+                    publish.accept(now);
+                    log.info("{} is {}", REIGN_HEALTH_SERVICE, now ? "SERVING" : "NOT_SERVING");
+                    reported = now;
+                } catch (RuntimeException e) {
+                    log.warn("{}: could not report {}; retrying: {}", REIGN_HEALTH_SERVICE,
+                            now ? "SERVING" : "NOT_SERVING", e.getMessage());
+                }
+            }
+        }
+    }
+
     @Override
     public void newTlsCert(X509.X509CertChain certChain, byte[] privateKeyDer) throws Exception {
-        // mTLS for the redo client is handled by the generated ServiceManager.
+        // Nothing to do: Stratum calls no other service itself, and the generated
+        // ServiceManager installs the certificate where it is used.
     }
 
     @Override
@@ -337,6 +453,9 @@ public class StratumHandler extends StratumVServiceBase {
         if (s != null) {
             s.shutdown();
             s.hazelcast().shutdown();
+        }
+        if (memberJournal != null) {
+            memberJournal.close();
         }
     }
 

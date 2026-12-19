@@ -23,7 +23,7 @@ import io.grpc.Status;
  * This member's view of committed writes, per record type: what Watch serves.
  *
  * <p>Fed only with writes the store has applied, which it does only once the
- * redo acked them at the level they were owed, so a watcher never sees a write
+ * journal acked them at the level they were owed, so a watcher never sees a write
  * that is not durable at its declared level (and never sees one that was
  * refused). The sequencer publishes each applied operation once, in commit
  * order, and every member, itself included, delivers it here

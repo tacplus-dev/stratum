@@ -18,11 +18,12 @@ import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.Redo
 import com.github.tacplusdev.stratum.model.types.sys.spec.Spec.Durability;
 
 /**
- * A tenant's redo log in memory, with the redo service's rules (redolog.Redo):
- * an append's seq must be exactly one past the log's last, MEMORY is refused,
- * and REMOTE is refused FAILED_PRECONDITION as today's redo refuses it until its
- * second site exists. A test can make it unreachable, and hold its acks: an
- * append is then in the log but its ack waits for {@link #releaseAcks}.
+ * A tenant's log in memory, for the store's tests: an append's seq must be
+ * exactly one past the log's last and MEMORY is refused, as in the journal, and
+ * the log can carry a compacted snapshot (which the local journal does not yet
+ * write). Its REMOTE refusal is never reached: the store refuses REMOTE before
+ * it appends. A test can make it unreachable, and hold its acks: an append is
+ * then in the log but its ack waits for {@link #releaseAcks}.
  */
 public final class InMemoryRedoLog implements RedoLog {
 
@@ -74,10 +75,10 @@ public final class InMemoryRedoLog implements RedoLog {
 
     /**
      * Folds the tail's operations up to seq {@code upto} into the snapshot, as
-     * the redo's compaction does: one PUT per live entry, at the last seq
-     * folded; an entry deleted inside the fold leaves nothing, its revision
-     * included. The redo itself never folds its newest operation; the contract
-     * (redolog.Redo Replay) does not promise that, so a test may fold it.
+     * a compacting log does: one PUT per live entry, at the last seq folded; an
+     * entry deleted inside the fold leaves nothing, its revision included. The
+     * store must not rely on the newest operation staying unfolded, so a test
+     * may fold it.
      */
     synchronized void compact(long upto) {
         Map<List<Object>, RedoChange> live = new LinkedHashMap<>();

@@ -25,7 +25,7 @@ import java.util.List;
  *
  * and the write surface (tacplus#163), each a thin call into the hand-written
  * store (com.github.tacplusdev.stratum.store.RecordStore), which owns the
- * locks, the redo ack and the change feed:
+ * locks, the journal ack and the change feed:
  *
  *   get<T>               → the entry's row and revision
  *   put<T>, insertIfAbsent<T>, replaceIfUnchanged<T>, delete<T>
@@ -142,8 +142,8 @@ public final class RecordMapImplGenerator {
         w.println("    private Map<String, Handle> queries() { return registry.get(); }");
         w.println();
         w.println("    /**");
-        w.println("     * Refuses a read until the store has replayed its tenant from the redo");
-        w.println("     * service. Emitted at every site that scans the store because those sites");
+        w.println("     * Refuses a read until the store has replayed its tenant from its");
+        w.println("     * journal. Emitted at every site that scans the store because those sites");
         w.println("     * ARE the read path: a store that has not replayed holds maps that look");
         w.println("     * answerable and are missing rows, and a count or a page taken off them");
         w.println("     * reads as complete. UNAVAILABLE, not INTERNAL — the condition clears on");
@@ -554,7 +554,7 @@ public final class RecordMapImplGenerator {
 
         if (records.stream().anyMatch(e -> !e.isPrivate && !e.clientWrites)) {
             w.println();
-            w.println("    /** The operation, all or nothing, once the redo service has acked it. */");
+            w.println("    /** The operation, all or nothing, once the journal has acked it. */");
             w.println("    @Override");
             w.println("    public " + msgs + ".RecordApplyResponse apply(Caller caller, " + msgs
                     + ".RecordApplyRequest req) throws ProtoException {");
