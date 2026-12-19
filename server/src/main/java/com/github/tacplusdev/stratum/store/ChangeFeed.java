@@ -14,6 +14,8 @@ import java.util.NoSuchElementException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongConsumer;
+import java.util.function.LongSupplier;
 
 import io.grpc.Status;
 
@@ -31,6 +33,19 @@ import io.grpc.Status;
  * from a revision this member has seen gets every change after it. One older
  * than that is answered OUT_OF_RANGE by the generated watch runtime, and the
  * caller re-watches from 0 (snapshot, then changes).
+ *
+ * <p>A change whose row is a soft deletion that expires (stratum#89, decision
+ * D5: a hidden row never comes back) carries its deadline, and this feed never
+ * hands it on at or after it: a subscription that reaches it then ends, and the
+ * history is cut after the newest such change. Like every other decision that
+ * hides a row, neither happens before the journal holds a clock floor at or past
+ * the deadline ({@code hold}), so a restart with the wall clock behind the
+ * deadline does not show the row again. A resume across any change that
+ * can expire relists instead ({@link #resumeMustRelist}), and so does one
+ * whose cursor a cut passed before its subscription was made. A
+ * live watch's drain normally takes a change as it is committed, so this mostly
+ * catches changes taken late (a replay); what the generated watch runtime has
+ * already buffered is beyond this feed (docs/DURABILITY.md).
  */
 public final class ChangeFeed {
 
@@ -50,8 +65,16 @@ public final class ChangeFeed {
         /** The row after the change, or the deleted row for a DELETE, protobuf-encoded. */
         public final byte[] row;
         public final long revision;
+        /** When {@link #row}, a soft deletion, expires (the store's time); 0 when it never does. */
+        public final long deadlineMs;
 
         public Change(String type, String mapKey, Kind kind, String namespace, byte[] row, long revision) {
+            this(type, mapKey, kind, namespace, row, revision, 0);
+        }
+
+        public Change(String type, String mapKey, Kind kind, String namespace, byte[] row, long revision,
+                      long deadlineMs) {
+            this.deadlineMs = deadlineMs;
             this.type = type;
             this.mapKey = mapKey;
             this.kind = kind;
@@ -80,9 +103,32 @@ public final class ChangeFeed {
 
     private final Map<String, Deque<Change>> history = new HashMap<>();
     private final Map<String, Long> lastRevision = new HashMap<>();
+    /** Per type, the newest expired change the history was cut after. */
+    private final Map<String, Long> cutThrough = new HashMap<>();
+    /** The store's time (D5), read only for a change that carries a deadline. */
+    private final LongSupplier clock;
+    /** Returns once the journal holds a clock floor of at least the deadline it is given, or throws. */
+    private final LongConsumer hold;
     private final List<Subscription> subscriptions = new CopyOnWriteArrayList<>();
     /** Advanced by every {@link #endAll}. Guarded by this. */
     private long generation;
+
+    /** A feed none of whose changes carries a deadline. */
+    public ChangeFeed() {
+        this(System::currentTimeMillis, deadline -> {
+            throw new IllegalStateException("this feed's changes carry no deadline");
+        });
+    }
+
+    /**
+     * {@code clock} is the store's time, which a change's deadline is measured in. {@code hold} returns once
+     * the journal holds a clock floor of at least the deadline it is given, and throws when it cannot: the feed
+     * calls it, never holding its own lock, before a watch end or a history cut acts on that deadline.
+     */
+    public ChangeFeed(LongSupplier clock, LongConsumer hold) {
+        this.clock = clock;
+        this.hold = hold;
+    }
 
     /** Delivers an applied operation to this member's watchers. */
     public void deliver(Committed op) {
@@ -90,7 +136,7 @@ public final class ChangeFeed {
             for (Change c : op.changes) {
                 Deque<Change> h = history.computeIfAbsent(c.type, t -> new ArrayDeque<>());
                 if (h.size() == HISTORY) {
-                    h.removeFirst();
+                    dropped(h.removeFirst());
                 }
                 h.addLast(c);
                 lastRevision.merge(c.type, c.revision, Math::max);
@@ -118,18 +164,142 @@ public final class ChangeFeed {
      * The iterator blocks for the next change; closing it, or interrupting the
      * thread reading it, ends it.
      */
-    public synchronized Iterator<Change> watch(String type, String namespace) {
+    public Iterator<Change> watch(String type, String namespace) {
+        return subscribe(type, namespace, false, 0, 0);
+    }
+
+    /**
+     * A new subscription, which first cuts {@code type}'s history after its newest change past its deadline.
+     * The cut waits for {@link #hold} at that deadline, taken outside this feed's lock so no delivery waits on
+     * the journal, and then cuts only changes whose deadline it holds: one that expires meanwhile stays, and
+     * the subscription's own check ends it ({@link Subscription#next}). With {@code checkGeneration}, a
+     * subscription for a snapshot older than the last {@link #endAll} ends at once. A resume from
+     * {@code fromRevision} (0: none) below the type's cut-through ends at once with OUT_OF_RANGE: a cut, or an
+     * overflow or reset past a change that can expire, has dropped changes after it.
+     */
+    private Iterator<Change> subscribe(String type, String namespace, boolean checkGeneration, long generation,
+                                       long fromRevision) {
         Subscription s = new Subscription(type, namespace);
-        for (Change c : history.getOrDefault(type, new ArrayDeque<>())) {
-            s.offer(c);
+        long held;
+        synchronized (this) {
+            if (checkGeneration && generation != this.generation) {
+                s.end(RESET_WHY);
+                return s;
+            }
+            try {
+                held = newestExpiredDeadline(type);
+            } catch (RuntimeException invalidClock) {
+                s.end("the store's clock cannot tell which changes expired; watch again");
+                return s;
+            }
         }
-        subscriptions.add(s);
+        if (held > 0) {
+            try {
+                hold.accept(held);
+            } catch (RuntimeException notHeld) {
+                // Says nothing about expiry: the journal does not keep it.
+                s.end(NOT_HELD_WHY);
+                return s;
+            }
+        }
+        synchronized (this) {
+            if (checkGeneration && generation != this.generation) {
+                s.end(RESET_WHY);
+                return s;
+            }
+            cutThrough(type, held);
+            if (fromRevision > 0 && fromRevision < cutThrough.getOrDefault(type, 0L)) {
+                // resumeMustRelist ran before this subscription existed, and the history has since
+                // dropped changes after the cursor.
+                s.end(Status.Code.OUT_OF_RANGE, "this watch's resume revision is older than the change history;"
+                        + " request a fresh snapshot from revision zero");
+                return s;
+            }
+            for (Change c : history.getOrDefault(type, new ArrayDeque<>())) {
+                s.offer(c);
+            }
+            subscriptions.add(s);
+        }
         return s;
+    }
+
+    private static final String RESET_WHY = "the change feed was reset after this watch's snapshot; watch again";
+    private static final String NOT_HELD_WHY = "this watch cannot go on now; watch again";
+
+    /**
+     * Whether a watch of {@code type} resuming after {@code fromRevision} must
+     * relist (OUT_OF_RANGE) rather than resume: it would cross a change whose row
+     * can expire, expired yet or not. Such a change is not handed on once its row
+     * has expired, and it may expire before the watch runtime hands it on, which
+     * would leave the watcher keeping the row it last saw. Per type, so a change
+     * in one namespace relists every namespace's resumes: conservative.
+     */
+    public synchronized boolean resumeMustRelist(String type, long fromRevision) {
+        if (fromRevision < cutThrough.getOrDefault(type, 0L)) {
+            return true;
+        }
+        for (Change c : history.getOrDefault(type, new ArrayDeque<>())) {
+            if (c.deadlineMs > 0 && c.revision > fromRevision) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * A change leaves the history unhanded-on for good (an overflow, {@link #endAll}). One whose row
+     * can expire is then treated as expired, so a resume from before it relists. Called holding this.
+     */
+    private void dropped(Change c) {
+        if (c.deadlineMs > 0) {
+            cutThrough.merge(c.type, c.revision, Math::max);
+        }
+    }
+
+    /** The latest deadline in {@code type}'s history that the store's time has reached, 0 for none. Called holding this. */
+    private long newestExpiredDeadline(String type) {
+        long now = 0;
+        long newest = 0;
+        for (Change c : history.getOrDefault(type, new ArrayDeque<>())) {
+            if (c.deadlineMs > 0) {
+                if (now == 0) {
+                    now = clock.getAsLong();
+                }
+                if (now >= c.deadlineMs) {
+                    newest = Math.max(newest, c.deadlineMs);
+                }
+            }
+        }
+        return newest;
+    }
+
+    /**
+     * Cuts {@code type}'s history after its newest change whose deadline is at most {@code held}, a deadline
+     * the store's time has reached and the journal's floor holds (0: none). Called holding this.
+     */
+    private void cutThrough(String type, long held) {
+        Deque<Change> h = history.get(type);
+        if (h == null || held == 0) {
+            return;
+        }
+        Change newest = null;
+        for (Change c : h) {
+            if (c.deadlineMs > 0 && c.deadlineMs <= held) {
+                newest = c;
+            }
+        }
+        if (newest == null) {
+            return;
+        }
+        while (h.removeFirst() != newest) {
+            // Everything up to the expired change goes, so a resume from before it relists.
+        }
+        cutThrough.merge(type, newest.revision, Math::max);
     }
 
     /**
      * How many times every watch was ended. A watch reads it before its
-     * snapshot and subscribes with {@link #watch(String, String, long)}.
+     * snapshot and subscribes with {@link #watch(String, String, long, long)}.
      */
     public synchronized long generation() {
         return generation;
@@ -139,15 +309,14 @@ public final class ChangeFeed {
      * {@link #watch(String, String)} for a snapshot read after
      * {@link #generation()} returned {@code generation}. If every watch was
      * ended since, the snapshot may hold what that dropped, so this watch is
-     * ended too.
+     * ended too. {@code fromRevision} is the watch's resume cursor (0 for a
+     * fresh watch): one that the history has dropped changes after since
+     * {@link #resumeMustRelist} accepted it ends with OUT_OF_RANGE. Only the
+     * cursor of the watch whose request creates the subscription is checked:
+     * the generated runtime shares one subscription per scope.
      */
-    public synchronized Iterator<Change> watch(String type, String namespace, long generation) {
-        if (generation != this.generation) {
-            Subscription s = new Subscription(type, namespace);
-            s.end("the change feed was reset after this watch's snapshot; watch again");
-            return s;
-        }
-        return watch(type, namespace);
+    public Iterator<Change> watch(String type, String namespace, long generation, long fromRevision) {
+        return subscribe(type, namespace, true, generation, fromRevision);
     }
 
     /**
@@ -160,6 +329,7 @@ public final class ChangeFeed {
         synchronized (this) {
             ended = new ArrayList<>(subscriptions);
             generation++;
+            history.values().forEach(h -> h.forEach(this::dropped));
             history.clear();
         }
         for (Subscription s : ended) {
@@ -179,6 +349,7 @@ public final class ChangeFeed {
         private final String namespace;
         private final LinkedBlockingQueue<Change> queue = new LinkedBlockingQueue<>();
         private volatile String endedWhy;
+        private volatile Status.Code endedCode = Status.Code.UNAVAILABLE;
         private Change next;
 
         Subscription(String type, String namespace) {
@@ -193,6 +364,11 @@ public final class ChangeFeed {
         }
 
         void end(String why) {
+            end(Status.Code.UNAVAILABLE, why);
+        }
+
+        void end(Status.Code code, String why) {
+            endedCode = code;
             endedWhy = why;
             subscriptions.remove(this);
             queue.add(END);
@@ -208,7 +384,7 @@ public final class ChangeFeed {
                 if (c == END) {
                     queue.add(END);
                     if (endedWhy != null && !endedWhy.isEmpty()) {
-                        throw Status.UNAVAILABLE.withDescription(endedWhy).asRuntimeException();
+                        throw Status.fromCode(endedCode).withDescription(endedWhy).asRuntimeException();
                     }
                     return false;
                 }
@@ -228,6 +404,35 @@ public final class ChangeFeed {
             }
             Change c = next;
             next = null;
+            if (c.deadlineMs > 0) {
+                String why = null;
+                boolean expired = false;
+                try {
+                    expired = clock.getAsLong() >= c.deadlineMs;
+                } catch (RuntimeException invalidClock) {
+                    why = "the store's clock cannot tell whether a row in this watch expired; watch again";
+                }
+                if (expired) {
+                    // Too late to hand on: its row is hidden now, and the watcher relists. The end
+                    // reveals the expiry, so it waits for the journal to keep it. No delivery
+                    // waits: hold is called outside the feed's lock.
+                    try {
+                        hold.accept(c.deadlineMs);
+                        why = "a row in this watch expired before it was delivered; watch again";
+                    } catch (RuntimeException notHeld) {
+                        // Says nothing about expiry: the journal does not keep it.
+                        why = NOT_HELD_WHY;
+                    }
+                }
+                if (why != null) {
+                    synchronized (ChangeFeed.this) {
+                        // Under the feed's lock, so no change is offered between the two.
+                        queue.clear();
+                        end(why);
+                    }
+                    throw Status.UNAVAILABLE.withDescription(why).asRuntimeException();
+                }
+            }
             return c;
         }
 

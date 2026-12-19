@@ -41,9 +41,10 @@ public final class RecordType {
         this(fullName, durability, parser, keyOf, namespaceOf, deleted, null);
     }
 
-    // Only an explicitly supplied retention interval enables expiry. Only Get honours
-    // it so far (not List, Watch, conditional writes or undelete), so the generated
-    // types must not pass one yet.
+    // Only an explicitly supplied retention interval enables expiry. Get, List, every
+    // write and the store's change feed honour it, but nothing purges an expired row
+    // yet and the generated watch runtime does not check its buffer again (#89,
+    // docs/DURABILITY.md), so the generated types must not pass one yet.
     RecordType(String fullName, Durability durability, Parser<? extends Message> parser,
                Function<Message, RedoKey> keyOf, Function<Message, String> namespaceOf,
                Predicate<Message> deleted, Duration deletionGrace) {
@@ -76,9 +77,16 @@ public final class RecordType {
 
     boolean hasDeletionGrace() { return deletionGraceMs != null; }
 
-    boolean pastGrace(long deletedAtMs, long nowMs) {
-        return deletionGraceMs != null && deletedAtMs > 0 && nowMs >= deletedAtMs
-                && nowMs - deletedAtMs >= deletionGraceMs;
+    /**
+     * When {@code row}'s soft deletion, stamped {@code deletedAtMs}, expires: 0 when
+     * it never does (no grace, not flagged, or an unknown, unstamped deletion). A deadline past
+     * {@code Long.MAX_VALUE} is {@code Long.MAX_VALUE}, which no real store time reaches.
+     */
+    long deletionDeadline(Message row, long deletedAtMs) {
+        if (deletionGraceMs == null || deletedAtMs <= 0 || !isDeleted(row)) {
+            return 0;
+        }
+        return deletedAtMs > Long.MAX_VALUE - deletionGraceMs ? Long.MAX_VALUE : deletedAtMs + deletionGraceMs;
     }
 
     public Message parse(ByteString bytes) throws InvalidProtocolBufferException {
