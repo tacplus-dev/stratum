@@ -1070,6 +1070,110 @@ class ReplicatedJournalTest {
     }
 
     /**
+     * Purge (stratum#89) across members and reigns: a purge is one journal line acked by W members like any
+     * write, so every member's journal folds the row out, the next reign's baseline (on another member, with
+     * every wall clock behind the deadline) does not hold it, and neither does a full restart. Undelete after
+     * the purge is NOT_FOUND everywhere. Only the sequencer purges.
+     */
+    @Test
+    @Timeout(300)
+    void aPurgeIsInEveryMembersJournalAndInEveryLaterReign() throws Exception {
+        FlaggedTypes types = graced();
+        RecordType type = types.byName(TYPE);
+        AtomicLong now = new AtomicLong(1000);
+        List<Node> nodes = new ArrayList<>();
+        for (int i = 0; i < N; i++) {
+            nodes.add(startClocked(i, types, now));
+        }
+        Node seq = settle();
+        long a = seq.store.write(WriteOp.put(type, cert("a", 1), type.durability()), "").getRevision();
+        seq.store.write(WriteOp.put(type, cert("b", 0), type.durability()), "");
+        var key = type.keyOf(cert("a", 1));
+        String ns = cert("a", 1).getNamespace();
+        String mapKey = EntryId.mapKey(key);
+        now.set(1500);
+        Node other = live.stream().filter(n -> n != seq).findFirst().orElseThrow();
+        assertEquals(0, other.store.purgeExpired(), "only the sequencer purges");
+        assertEquals(a, journalRows(seq).get(mapKey), "nothing purged yet");
+        assertEquals(1, seq.store.purgeExpired());
+        assertFalse(journalRows(seq).containsKey(mapKey), "the sequencer's own journal holds the purge");
+        waitFor(() -> live.stream().noneMatch(n -> {
+            try {
+                return journalRows(n).containsKey(mapKey);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }));
+        for (Node n : live) {
+            assertFalse(mapRows(n).containsKey(mapKey), "the maps on member " + n.id);
+        }
+
+        kill(seq);
+        now.set(1200);
+        Node next = settle(N - 1, N - 1);
+        for (Node n : live) {
+            assertFalse(journalRows(n).containsKey(mapKey), "the reign's baseline on member " + n.id);
+            assertEquals(java.util.Set.of(cert("b", 0)), scanAll(n), "member " + n.id);
+        }
+        assertEquals(ProtoException.NOT_FOUND, code(() -> next.store.get(TYPE, key, ns, "")));
+        assertEquals(ProtoException.NOT_FOUND, code(() -> next.store.write(
+                WriteOp.replaceIfRevision(type, cert("a", 0), a, type.durability()), "")), "no undelete");
+        assertEquals(ProtoException.NOT_FOUND, code(() -> next.store.write(
+                WriteOp.replaceIfPresent(type, cert("a", 0), type.durability()), "")), "no undelete");
+
+        nodes.set(nodes.indexOf(seq), restart(seq));
+        settle();
+        for (Node n : new ArrayList<>(live)) {
+            stop(n);
+        }
+        for (Node n : nodes) {
+            restart(n);
+        }
+        Node again = settle();
+        for (Node n : live) {
+            assertFalse(journalRows(n).containsKey(mapKey), "member " + n.id + "'s journal after a full restart");
+            assertEquals(java.util.Set.of(cert("b", 0)), scanAll(n), "member " + n.id + " after a full restart");
+        }
+        assertEquals(ProtoException.NOT_FOUND, code(() -> again.store.get(TYPE, key, ns, "")));
+    }
+
+    /**
+     * A purge hides its row like any hiding answer: before it purges, the sequencer holds the clock floor at
+     * the deadline and publishes it to stratum.meta, so a watch on a member whose own clock is behind the
+     * deadline also finds the purge's change expired and ends (relists), never receiving the row's bytes.
+     */
+    @Test
+    @Timeout(300)
+    void aWatchOnAMemberWhoseClockIsBehindNeverReceivesAPurgedRowsBytes() throws Exception {
+        FlaggedTypes types = graced();
+        RecordType type = types.byName(TYPE);
+        AtomicLong seqNow = new AtomicLong(1000);
+        AtomicLong otherNow = new AtomicLong(1000);
+        List<Node> nodes = new ArrayList<>();
+        nodes.add(startClocked(0, types, seqNow));
+        nodes.add(startClocked(1, types, otherNow));
+        nodes.add(startClocked(2, types, otherNow));
+        Node seq = settle();
+        assertEquals(nodes.get(0), seq, "the oldest member");
+        Node other = nodes.get(1);
+        // The change topic is ordered: once the other member delivers this write, every reign's reset before it
+        // has reached its feed too, so no reset ends the watch below.
+        long marker = seq.store.write(WriteOp.put(type, cert("z", 0), type.durability()), "").getRevision();
+        waitFor(() -> other.store.feed().lastRevision(TYPE) >= marker);
+        var watch = other.store.feed().watch(TYPE, null);
+        assertEquals(marker, watch.next().revision, "the history since the last reset: the marker");
+        seq.store.write(WriteOp.put(type, cert("a", 1), type.durability()), "");
+        assertEquals(1500, watch.next().deadlineMs, "the soft deletion, received before its deadline");
+
+        seqNow.set(1500);
+        assertEquals(1, seq.store.purgeExpired());
+        var ended = assertThrows(io.grpc.StatusRuntimeException.class, watch::next,
+                "a member whose clock reads 1000 ends the watch too");
+        assertEquals(io.grpc.Status.Code.UNAVAILABLE, ended.getStatus().getCode());
+        assertEquals(java.util.Set.of(cert("z", 0)), scanAll(other));
+    }
+
+    /**
      * Only the sequencer's time is journalled, so a List on another member leaves out only rows whose
      * deadline the sequencer's time has reached, and only once the journal holds that floor: with the
      * sequencer's clock behind the member's the row is still listed, and once hidden it stays hidden after a

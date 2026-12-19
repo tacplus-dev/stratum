@@ -33,9 +33,19 @@ public final class WriteOp {
     final Message expectedItem;
     /** What the write asked for; never lower than its type's level by the time it runs. */
     final Durability durability;
+    /**
+     * A purge ({@link #purge}): a DELETE of a soft deletion past its grace, at {@link #expectedRevision}.
+     * Only the sequencer's own sweep builds one; no client op decodes to it and it is never forwarded.
+     */
+    final boolean purge;
 
     private WriteOp(Kind kind, RecordType type, RedoKey key, Message item, String namespace,
                     Long expectedRevision, Message expectedItem, Durability durability) {
+        this(kind, type, key, item, namespace, expectedRevision, expectedItem, durability, false);
+    }
+
+    private WriteOp(Kind kind, RecordType type, RedoKey key, Message item, String namespace,
+                    Long expectedRevision, Message expectedItem, Durability durability, boolean purge) {
         this.kind = kind;
         this.type = type;
         this.entry = new EntryId(type.fullName(), key);
@@ -44,6 +54,7 @@ public final class WriteOp {
         this.expectedRevision = expectedRevision;
         this.expectedItem = expectedItem;
         this.durability = durability;
+        this.purge = purge;
     }
 
     public static WriteOp put(RecordType type, Message item, Durability durability) {
@@ -76,6 +87,15 @@ public final class WriteOp {
         return new WriteOp(Kind.DELETE, type, key, null, namespace, null, null, durability);
     }
 
+    /**
+     * The purge of {@code type}'s entry {@code key} (stratum#89): applied only if the entry is still the soft
+     * deletion at {@code expectedRevision} and past its deadline at the write's own time (D5); refused ABORTED
+     * otherwise. Held to no namespace.
+     */
+    static WriteOp purge(RecordType type, RedoKey key, long expectedRevision) {
+        return new WriteOp(Kind.DELETE, type, key, null, "", expectedRevision, null, type.durability(), true);
+    }
+
     /** A forwarded single write names the record by its proto name and carries its key and rows as bytes. */
     record Forwarded(Kind kind, String typeName, ByteString key, ByteString item, String namespace,
                      Long expectedRevision, ByteString expectedItem, int durability) implements Serializable {
@@ -92,6 +112,10 @@ public final class WriteOp {
     }
 
     Forwarded forSequencer() {
+        if (purge) {
+            // Forwarded, it would arrive as a plain DELETE, which no longer checks the revision or the deadline.
+            throw new IllegalStateException("a purge runs on the sequencer that decided it; it is never forwarded");
+        }
         return new Forwarded(kind, type.fullName(), entry.key().toByteString(),
                 item == null ? null : item.toByteString(), namespace, expectedRevision,
                 expectedItem == null ? null : expectedItem.toByteString(), durability.getNumber());

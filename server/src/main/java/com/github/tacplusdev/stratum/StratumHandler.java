@@ -11,6 +11,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -51,7 +54,9 @@ import com.github.tacplusdev.stratum.model.types.sys.x509.X509;
  * once {@code local_journal.min_durable_copies} members hold it), and a keeper
  * thread that starts a reign whenever this member is the sequencer and out of
  * sync: at start, after any membership change, and after a failed write. Until
- * the first reign finishes the plane answers UNAVAILABLE. Every row stays
+ * the first reign finishes the plane answers UNAVAILABLE. Its own thread purges
+ * soft deletions past their grace once a minute ({@link RecordStore#purgeExpired}),
+ * off the keeper, so a long sweep never delays a readiness report. Every row stays
  * resident in memory and every read is served from there; the journal is for
  * durability and recovery only.
  *
@@ -83,6 +88,8 @@ public class StratumHandler extends StratumVServiceBase {
 
     /** The longest the keeper waits between replay attempts while the journal cannot be replayed. */
     private static final long MAX_REPLAY_BACKOFF_MS = 30_000;
+    /** How often this member purges soft deletions past their grace, when it is the sequencer (stratum#89). */
+    private static final Duration PURGE_INTERVAL = Duration.ofMinutes(1);
     /** The grpc.health.v1 service a member's readiness probe asks: SERVING while it is in sync with a completed reign. */
     public static final String REIGN_HEALTH_SERVICE = "stratum.Reign";
 
@@ -94,6 +101,7 @@ public class StratumHandler extends StratumVServiceBase {
     // The forwards to the other members' ports, opened once: a retried start reuses them.
     private MemberNetwork network;
     private Thread keeper;
+    private ScheduledExecutorService purger;
     private MemberJournal memberJournal;
     private ReplicatedJournal journal;
     private StratumRecordMaps recordMaps;
@@ -353,6 +361,13 @@ public class StratumHandler extends StratumVServiceBase {
                     serving -> sm.setServiceServing(REIGN_HEALTH_SERVICE, serving))), "stratum-replay");
             keeper.setDaemon(true);
             keeper.start();
+            purger = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "stratum-purge");
+                t.setDaemon(true);
+                return t;
+            });
+            purger.scheduleWithFixedDelay(() -> purge(s), PURGE_INTERVAL.toMillis(), PURGE_INTERVAL.toMillis(),
+                    TimeUnit.MILLISECONDS);
         } catch (RuntimeException | Error e) {
             // Nothing holds the member: take it out of the cluster rather than leave
             // it owning partitions nobody can reach, and release the volume.
@@ -404,6 +419,21 @@ public class StratumHandler extends StratumVServiceBase {
         }
     }
 
+    /**
+     * One purge sweep; it never throws, so the schedule keeps running. A purge that is not acked leaves the
+     * store out of sync, and the keeper replays, which decides it.
+     */
+    private static void purge(RecordStore s) {
+        try {
+            int purged = s.purgeExpired();
+            if (purged > 0) {
+                log.info("purged {} soft deletion(s) past their grace", purged);
+            }
+        } catch (RuntimeException e) {
+            log.warn("purging soft deletions past their grace failed; the next sweep retries: {}", e.getMessage());
+        }
+    }
+
     /** Sets {@value #REIGN_HEALTH_SERVICE} on the ServiceManager's health manager when the journal's readiness changes. */
     static final class ReignReadiness {
         private final BooleanSupplier ready;
@@ -448,6 +478,10 @@ public class StratumHandler extends StratumVServiceBase {
         log.info("stratum shutting down");
         if (keeper != null) {
             keeper.interrupt();
+        }
+        if (purger != null) {
+            // Not shutdownNow: a sweep's append and ack wait are not interrupted. It ends with the store below.
+            purger.shutdown();
         }
         RecordStore s = store;
         if (s != null) {

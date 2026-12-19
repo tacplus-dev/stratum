@@ -249,11 +249,11 @@ write per member.
   answered `OUT_OF_RANGE` (`RecordStore.watchRevision`), and re-watches from 0.
 - A watch is held to the caller's namespace; a fleet-wide (`/system`) caller sees every namespace.
 
-## Soft-deletion expiry (built, not enabled)
+## Soft-deletion expiry and purge (built, not enabled)
 
 stratum#89, decision D5 (a hidden row never comes back). The sequencer stamps deletions over any journal
 (the replicated journal in production; the in-memory test log stamps nothing), and no generated record type
-passes a grace yet, so nothing expires in a deployment today.
+passes a grace yet, so nothing expires or is purged in a deployment today.
 
 - **The stamp.** The first flagged write of a row records the store's time in `RedoChange.deleted_at_ms`.
   It is journalled with the row, kept with it in memory in `stratum.deleted-at`, folded into every reign's
@@ -364,14 +364,39 @@ passes a grace yet, so nothing expires in a deployment today.
   These relists are conservative and per type (a soft deletion in one namespace relists every namespace's
   resumes). When the feed ends a subscription, the generated runtime closes that scope's stream: every
   client on that scope sees a clean end of stream, not the reason, and must watch again on its own. A watcher that received a soft deletion before its
-  deadline gets no event when it expires: it holds the flagged row until purge's delete, and the row does
-  not carry its stamp, so the client cannot work out the deadline itself.
+  deadline gets no event when it expires: it holds the flagged row until the purge ends its watch (below),
+  and the row does not carry its stamp, so the client cannot work out the deadline itself.
+- **Purge.** Once a minute each member's `stratum-purge` thread (`StratumHandler`, off the keeper, so a long
+  sweep never delays a readiness report) runs `RecordStore.purgeExpired`, which does nothing unless the member
+  is the sequencer and in sync. It reads only stamped rows (`stratum.deleted-at`). A soft deletion whose
+  deadline (its stamp, the store's time at the row's first flagged write, plus its type's grace) the store's
+  time has reached is removed for good, so the rule that purges a row is the one that hides it, never the
+  wall clock (D5). A purge hides its row like any hiding answer, so before any purge the sweep holds the
+  journal's floor at its latest deadline and publishes it to `stratum.meta` (`holdUpTo`); if it cannot, the
+  sweep purges nothing. Then each row is one conditional delete through the write path (`WriteOp.purge`,
+  never forwarded), decided under the entry's lock, at the write's own time in ticket order, against the
+  revision the sweep read: a row that changed since (an undelete decided before its deadline and applied
+  meanwhile) is kept. Only rows in the maps are candidates, and the maps hold only acked writes; behind a
+  write whose outcome is unknown the journal refuses every append until the store replays, so no purge is
+  decided over it. Like any write, a purge is one journal line, acked by W members before the maps change,
+  and the journal already holds a floor at or past its deadline. Every replay applies it and every reign's baseline folds the
+  row out, so no member and no later reign has the row again. After a purge the entry is absent: Get,
+  ReplaceIfPresent, ReplaceIfUnchanged and Delete answer NOT_FOUND, so there is no undelete, and a PUT or
+  InsertIfAbsent creates a new row at a new revision. The purge's change carries the row's deadline, which
+  every member's time has reached (the floor published above), so no member's feed hands the row's bytes
+  on: a watch that reaches it ends ("watch again") and relists without the row, and a replayed purge resets
+  every watch (above). If `stratum.meta` loses that floor before another member's watch reaches the change,
+  a member whose clock is behind the deadline may hand the delete on with the row's bytes, as it may still
+  show a row hidden before the loss (above). A purge that is not
+  acked fails the sweep (logged); the store replays, which decides it, and the next sweep goes on. Each purge
+  costs one append and fsync on W members and ends the watches of its type that see its namespace; nothing
+  batches them, so rows that expire together relist a watcher up to once per row.
 - **Not yet:**
   - The generated watch runtime (`CollectionRuntime.Ring`) buffers changes and hands them to lagging and
     resuming watchers without checking them again. A change already in that buffer when its row expires can
     still be delivered. Closing that needs a tacplus change in every language: a validity check right before
     each delivery, and a relist signal: tacplus-dev/tacplus#1303.
-  - Purge (below). Expiry is enabled only together with purge and the runtime check above.
+  - Expiry and purge are enabled only together with the runtime check above.
 
 ## Tenant deletion
 
@@ -380,14 +405,10 @@ with its namespace, and every member's claim (and the disk behind it) must be de
 
 ## Known gaps (stratum#87)
 
-- **Soft-deleted rows are not purged.** A row with `(spec.deleted_flag)` set stays in memory, and in the
-  journal's baselines, until someone deletes it. The daily checkpoint used to purge such rows after
-  `deleted_max_age`; it was removed with the rest of the disk path and nothing replaces it yet. Queries
-  still exclude flagged rows unless `include_deleted` is set. Expiry hides such a row once its grace has
-  passed (above), but a purge still has to remove it: a sweep on the sequencer that issues a delete through
-  the write path, conditional on the row's revision and flag still being the expired ones. It has to be an
-  internal op, since a client's Delete of an expired row answers NOT_FOUND, and its watch delete must not
-  carry the row's bytes.
+- **No generated type passes a grace yet.** Expiry and purge (above) take a type's grace from its
+  `RecordType`, and the generated types pass none until the watch runtime checks its buffer
+  (tacplus-dev/tacplus#1303), so a row with `(spec.deleted_flag)` set stays in memory, and in the journal's
+  baselines, until someone deletes it. Queries still exclude flagged rows unless `include_deleted` is set.
 - **MEMORY writes are per cluster lifetime.** They are not in the log, so a full restart loses them by
   definition.
 - **Point-in-time restore** is done by editing the journals by hand.
@@ -425,13 +446,18 @@ with its namespace, and every member's claim (and the disk behind it) must be de
   claim not counting toward R; a genesis that reached one disk; a damaged journal moved aside and re-based;
   a torn last line dropped and an unacknowledged complete one decided; a volume of another tenant (or with
   no stamp) refused; promises refusing an older reign's lines and baselines; unsupported N and W refused;
-  MEMORY rows not recovered; deletion stamps kept with the row and recovered.
+  MEMORY rows not recovered; deletion stamps kept with the row and recovered; a purge in every member's
+  journal and in every later reign and full restart; a purged row's bytes never handed to a watch on a member
+  whose clock is behind.
 - `server/src/test/java/com/github/tacplusdev/stratum/JournalStartupTest.java`: the start refuses without
   `local_journal` before anything else, refuses a relative, empty or missing `disk_dir`, a volume already
   open and a volume of another tenant; `min_durable_copies` defaults to 2 and 0 fails validation.
 - `.../store/RecordStoreTest.java`: the write answers, Apply all or nothing, lock order, apply-after-ack,
   REMOTE refused before it takes a seq, replay at start, forwarding, and Watch delivering only acked writes,
-  against an in-memory log (`store/InMemoryRedoLog.java`).
+  against an in-memory log (`store/InMemoryRedoLog.java`); expiry and purge against a one-member replicated
+  journal (purge at the deadline and not before, by the store's time and not the wall clock, across a
+  restart, never of a row undeleted before its deadline, never over a write whose outcome is unknown, an
+  unacked purge decided by the replay, and never handing a purged row to a watcher).
 - `.../store/CompactedRevisionTest.java`: the next revision exceeds every one issued (#82).
 - `.../RecordWriteSurfaceE2ETest.java`: the same answers over gRPC through the generated wrapper.
 
