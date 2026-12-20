@@ -4,11 +4,14 @@ package com.github.tacplusdev.stratum.store;
 
 import java.io.IOException;
 import java.io.Serializable;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
@@ -98,6 +101,8 @@ public final class ReplicatedJournal implements RedoLog {
 
     // Guarded by this.
     private long epoch;
+    /** The cluster's members (their UUIDs) when reign {@link #epoch} started, sent with each reign-complete call. */
+    private Set<String> reignMembers = Set.of();
     private boolean localInSync;
     private final Map<UUID, Peer> peers = new LinkedHashMap<>();
     /** A membership change: no write before the next reign. */
@@ -357,6 +362,11 @@ public final class ReplicatedJournal implements RedoLog {
                     + minCopies + " needed; nothing of it is applied");
         }
         epoch = e;
+        Set<String> ids = new HashSet<>();
+        for (Member m : present) {
+            ids.add(m.getUuid().toString());
+        }
+        reignMembers = Set.copyOf(ids);
         log.info("reign {}: {} member(s) in sync (writes need {})", e, accepted, minCopies);
         // Armed before the hand-off: a present member that did not install the baseline is probed for re-admission.
         if (accepted < present.size()) {
@@ -381,11 +391,11 @@ public final class ReplicatedJournal implements RedoLog {
 
         // Complete: every member that installed the baseline is in the set writes are acked against.
         if (localInSync) {
-            local.reigned(e);
+            local.reigned(e, reignMembers);
         }
         // Peers holds only the members that installed this reign's baseline (see the install loop above).
         for (Peer p : peers.values()) {
-            if (call(p.member, JournalCall.reigned(e)) == null) {
+            if (call(p.member, JournalCall.reigned(e, reignMembers)) == null) {
                 // Not a reason for another reign: W members hold the baseline and writes go on. It is told again.
                 log.warn("reign {}: member {} was not told the reign is complete; telling it again", e,
                         p.member.getAddress());
@@ -407,12 +417,14 @@ public final class ReplicatedJournal implements RedoLog {
     }
 
     private void tell(long e, Peer p, int tries) {
+        Set<String> members;
         synchronized (this) {
             if (epoch != e || mustReign || peers.get(p.member.getUuid()) != p || !p.inSync) {
                 return;
             }
+            members = reignMembers;
         }
-        if (call(p.member, JournalCall.reigned(e)) != null) {
+        if (call(p.member, JournalCall.reigned(e, members)) != null) {
             log.info("reign {}: member {} told the reign is complete after {} failed call(s)", e,
                     p.member.getAddress(), tries);
             return;
@@ -441,6 +453,27 @@ public final class ReplicatedJournal implements RedoLog {
         synchronized (this) {
             return localInSync && !mustReign;
         }
+    }
+
+    /**
+     * Whether this member's journal holds the baseline of a reign the sequencer completed and the cluster's
+     * members are still exactly those that reign started with (stratum#110 review): any change, a member lost or
+     * joined, starts a reign that may rebuild the maps, and this answers no from the moment the member list
+     * changes, before the next reign's promise reaches this member and whatever the membership listeners have
+     * run. Takes no lock, so a reader never waits for an append's force.
+     */
+    public boolean reignMembersPresent() {
+        Set<String> reign = local.reignMembers();
+        Set<Member> now = hz.getCluster().getMembers();
+        if (reign.isEmpty() || now.size() != reign.size()) {
+            return false;
+        }
+        for (Member m : now) {
+            if (!reign.contains(m.getUuid().toString())) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Schedules a status probe of the members outside the in-sync set ({@link #probe}), after the backoff. */
@@ -753,9 +786,16 @@ public final class ReplicatedJournal implements RedoLog {
             return new JournalCall(Kind.APPEND, epoch, 0, 0, null, List.of(op), false);
         }
 
-        /** Reign {@code epoch} is complete; answers with the member's status. */
-        static JournalCall reigned(long epoch) {
-            return new JournalCall(Kind.REIGNED, epoch, 0, 0, null, List.of(), false);
+        /**
+         * Reign {@code epoch}, whose cluster was {@code members} (their UUIDs), is complete; answers with the
+         * member's status.
+         */
+        static JournalCall reigned(long epoch, Set<String> members) {
+            List<byte[]> ids = new ArrayList<>(members.size());
+            for (String id : members) {
+                ids.add(id.getBytes(StandardCharsets.UTF_8));
+            }
+            return new JournalCall(Kind.REIGNED, epoch, 0, 0, null, ids, false);
         }
 
         @Override
@@ -807,7 +847,17 @@ public final class ReplicatedJournal implements RedoLog {
                     }
                     case APPEND -> j.append(epoch, RedoAppend.parseFrom(payload.get(0)));
                     case REIGNED -> {
-                        j.reigned(epoch);
+                        Set<String> members = new HashSet<>();
+                        for (byte[] b : payload) {
+                            members.add(new String(b, StandardCharsets.UTF_8));
+                        }
+                        if (members.isEmpty() && hz != null) {
+                            // A sequencer of an earlier build sends none: this member's own view of the cluster.
+                            for (Member m : hz.getCluster().getMembers()) {
+                                members.add(m.getUuid().toString());
+                            }
+                        }
+                        j.reigned(epoch, members);
                         r.status = j.status();
                     }
                     default -> throw new IOException("unknown journal call " + kind);

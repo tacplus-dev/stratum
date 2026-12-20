@@ -122,6 +122,11 @@ public final class MemberJournal implements AutoCloseable {
     private List<RedoChange> installing;
     /** The completed reign whose baseline this journal holds, with every line since; 0 for none. */
     private long current;
+    /**
+     * The cluster's members (their UUIDs) in reign {@link #current}, as the sequencer sent them; empty while it is
+     * 0. Written under the lock, read without it ({@link #reignMembers}).
+     */
+    private volatile Set<String> reignMembers = Set.of();
 
     /** Runs every file operation; never interrupted, and stopped with {@code shutdown()}, never {@code shutdownNow()}. */
     private final ExecutorService io = Executors.newSingleThreadExecutor(r -> {
@@ -370,6 +375,7 @@ public final class MemberJournal implements AutoCloseable {
             }
             // A newer reign: this journal is out of the in-sync set until that reign re-bases it.
             current = 0;
+            reignMembers = Set.of();
             write(PROMISE, json(() -> Helpers.journalPromiseToJson(JournalPromise.newBuilder().setEpoch(e).build())));
             promised = e;
             return new Status(true, promised, epoch, lastSeq, initialized, damaged);
@@ -424,6 +430,7 @@ public final class MemberJournal implements AutoCloseable {
     private void installHere(long e, long seq, List<RedoChange> changes) throws IOException {
         // Another baseline: ready again only once the sequencer completes the reign it belongs to.
         current = 0;
+        reignMembers = Set.of();
         if (e < promised) {
             throw new IOException("baseline of reign " + e + " is below this journal's promise " + promised);
         }
@@ -470,6 +477,7 @@ public final class MemberJournal implements AutoCloseable {
         } catch (IOException | RuntimeException x) {
             // A line this journal failed or refused: the sequencer counts it out of the in-sync set.
             current = 0;
+            reignMembers = Set.of();
             throw x;
         }
     }
@@ -492,14 +500,24 @@ public final class MemberJournal implements AutoCloseable {
     }
 
     /**
-     * The sequencer completed reign {@code e}: W members hold its baseline and the
-     * store has it. This journal is ready if the baseline it holds is that reign's
-     * and nothing has failed or been promised since.
+     * The sequencer completed reign {@code e}, whose cluster was {@code members}
+     * (their UUIDs): W members hold its baseline and the store has it. This journal
+     * is ready if the baseline it holds is that reign's and nothing has failed or
+     * been promised since.
      */
-    public synchronized void reigned(long e) {
+    public synchronized void reigned(long e, Set<String> members) {
         if (initialized && !uncertain && epoch == e && promised == e) {
             current = e;
+            reignMembers = Set.copyOf(members);
         }
+    }
+
+    /**
+     * The cluster's members (their UUIDs) in the reign {@link #ready} counts, or none while it counts none; read
+     * without the lock, so a reader never waits for an append's force.
+     */
+    public Set<String> reignMembers() {
+        return reignMembers;
     }
 
     /** Whether this journal holds the baseline of the reign the sequencer last completed, and every line since. */

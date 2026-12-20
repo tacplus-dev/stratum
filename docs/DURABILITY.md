@@ -250,9 +250,23 @@ write per member.
   The store applies writes in revision order and sets that revision only once a write's rows are in, so the
   scan holds every change at or below it. A change that lands during the scan is above it, and the feed hands
   it on: a row's revision read after the scan alone could skip it.
+- **A snapshot is complete at a positive revision on every member** once anything was written. On the
+  production journals its revision is at least that last applied revision read before the scan, on every
+  resident type, so after the last row of a type is deleted the empty snapshot is at or above the deletion,
+  also on a member that did not run the replay (every other member after a full restart, or one that joined
+  later), whose feed has delivered nothing. At revision 0 a receiver would keep the rows it holds
+  (tacplus#1277). The generated watch hands an empty snapshot as an empty iterator, never null. Like the
+  feed's own cursor, this relies on the maps holding every applied row, which a loss of partitions (two
+  members lost at once) breaks until the next reign's replay rebuilds them: reads are refused until then
+  (below, Reads wait for the reign).
+- **A watch the store ends is woken at once**, idle or not: every end (a reign's reset, a gap in this
+  member's topic, shutdown) goes through the subscription's end, which wakes its reader, so the store's own
+  config push feed, which no write wakes, watches again and gets a fresh snapshot (`ReplicatedJournalTest`
+  runs the reign's reset).
 - **Resume** within the last 4096 changes per record type (`ChangeFeed.HISTORY`); older is `OUT_OF_RANGE`.
 - **A reign restores rows, not their change history.** A watch resuming from a revision issued before it is
-  answered `OUT_OF_RANGE` (`RecordStore.watchRevision`), and re-watches from 0.
+  answered `OUT_OF_RANGE` (`RecordStore.watchRevision`), and re-watches from 0. Only the sequencer, which ran
+  the replay, holds that floor; another member does not refuse such a resume yet (a known gap).
 - A watch is held to the caller's namespace; a fleet-wide (`/system`) caller sees every namespace.
 
 ## Soft-deletion expiry and purge
@@ -457,10 +471,43 @@ with its namespace, and every member's claim (and the disk behind it) must be de
   timeout is future work.
 - **A sequencer whose own disk fails cannot write**, even with two healthy members: it does not step down.
   Replace its pod (or its claim).
-- **Reads go on over maps a reign has not rebuilt.** With two members crashed (one backup), the survivor
-  cannot hold a reign, yet reads keep answering from the maps it still has, which may lack the lost
-  partitions' rows, until a member returns and a reign rebuilds them. During a reign, reads see each row at
-  its value before or after, and rows the reign removes until it removes them.
+- **Reads wait for the reign** (stratum#110 review). When more members are lost at once than a map has
+  copies (two with one backup, one with `STRATUM_BACKUP_COUNT=0`), the maps lose the partitions only they
+  held, while `stratum.meta` can keep the last applied revision and the replayed mark: a watch would answer a
+  snapshot missing rows at a positive revision, which tells a tacplus#1285 receiver to drop them, and a Get
+  NOT_FOUND. So every read (scans, watches, Gets) is refused UNAVAILABLE, which the generated watcher
+  retries, unless the member knows of no reign pending or under way (`RecordStore.reignComplete`):
+  - its journal holds the baseline of a reign the sequencer completed, and the cluster's members are still
+    exactly those that reign started with (`ReplicatedJournal.reignMembersPresent`; the sequencer sends them
+    with each reign-complete call). This turns false the moment the member list changes, before the next
+    reign's promise reaches the member and whatever the membership listeners have run, for a member that
+    restarted or joined until a reign re-bases it, and from a reign's promise until the store holds its
+    baseline. It takes no lock, so a read never waits for an append's force;
+  - on the sequencer, also in sync: once its reign's replay has completed, and until a failed write.
+
+  A watch's snapshot is checked again after its scan, so a loss during the scan refuses it too.
+  `ReplicatedJournalTest` holds the window open both ways, with no keeper to start a reign:
+  `noMemberServesAReadWhileTheMapsAwaitTheReignThatRebuildsThem` (two crashed, one back on an empty claim, so
+  no read quorum) and `withNoBackupTheMembersThatOutliveACrashServeNoReadBeforeTheNextReign` (one crashed
+  with no backup: the other two refuse though the peer's journal is still ready). Each then serves every
+  row once the reign completes.
+
+  The cost: every membership change, a rolling restart's included, makes every member refuse reads until
+  the reign completes, as readiness already reports NOT_SERVING from the reign's promise, and the generated
+  watcher's backoff (up to 30 s) can delay a feed's next snapshot after a long refusal. A peer whose
+  reign-complete call is never delivered (five tries) refuses until a later reign, as it reports NOT_SERVING;
+  one whose append fails refuses until the reign its status probe starts re-bases it.
+
+  Still open, by code reading: the fence rests on Hazelcast changing a member's member list no later than
+  the partition table that empties a lost partition; a Get or a scan that is not a watch's is not checked
+  again after it reads, so one a loss lands in can answer NOT_FOUND or miss rows; the fence is complete only
+  once every member runs this build (a sequencer of an earlier build sends no members with the
+  reign-complete call, and the member then records its own view at that call, not the reign's); and a
+  member told a reign is complete serves before
+  the sequencer removes rows the baseline lacks (changed above the old last revision; the reign's reset then
+  ends every watch). Where one of these lets an incomplete snapshot through at a positive revision, the
+  relist after the reign can come at that same revision, so a receiver that took it keeps it until the next
+  write.
 - **No group commit**, and the sequencer forces its own line on the write path.
 - **The tail grows until the next reign.** A tenant with no membership change keeps one tail; there is no
   periodic checkpoint.
