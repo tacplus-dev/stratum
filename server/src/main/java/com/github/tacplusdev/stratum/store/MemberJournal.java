@@ -101,6 +101,11 @@ public final class MemberJournal implements AutoCloseable {
                          boolean damaged) implements Serializable {
     }
 
+    /** A reign the sequencer completed, and the cluster's members (their UUIDs) when it started. */
+    public record Reign(long epoch, Set<String> members) {
+        static final Reign NONE = new Reign(0, Set.of());
+    }
+
     private final Path dir;
     private final int maxLineBytes;
     private final BiConsumer<Path, String> appendLine;
@@ -120,13 +125,11 @@ public final class MemberJournal implements AutoCloseable {
     private List<RedoReplayEntry> readCache;
     private String installId;
     private List<RedoChange> installing;
-    /** The completed reign whose baseline this journal holds, with every line since; 0 for none. */
-    private long current;
     /**
-     * The cluster's members (their UUIDs) in reign {@link #current}, as the sequencer sent them; empty while it is
-     * 0. Written under the lock, read without it ({@link #reignMembers}).
+     * The completed reign whose baseline this journal holds, with every line since, and its members as the
+     * sequencer sent them; {@link Reign#NONE} for none. Written under the lock, read without it ({@link #completed}).
      */
-    private volatile Set<String> reignMembers = Set.of();
+    private volatile Reign completed = Reign.NONE;
 
     /** Runs every file operation; never interrupted, and stopped with {@code shutdown()}, never {@code shutdownNow()}. */
     private final ExecutorService io = Executors.newSingleThreadExecutor(r -> {
@@ -374,8 +377,7 @@ public final class MemberJournal implements AutoCloseable {
                 return new Status(false, promised, epoch, lastSeq, initialized, damaged);
             }
             // A newer reign: this journal is out of the in-sync set until that reign re-bases it.
-            current = 0;
-            reignMembers = Set.of();
+            completed = Reign.NONE;
             write(PROMISE, json(() -> Helpers.journalPromiseToJson(JournalPromise.newBuilder().setEpoch(e).build())));
             promised = e;
             return new Status(true, promised, epoch, lastSeq, initialized, damaged);
@@ -429,8 +431,7 @@ public final class MemberJournal implements AutoCloseable {
 
     private void installHere(long e, long seq, List<RedoChange> changes) throws IOException {
         // Another baseline: ready again only once the sequencer completes the reign it belongs to.
-        current = 0;
-        reignMembers = Set.of();
+        completed = Reign.NONE;
         if (e < promised) {
             throw new IOException("baseline of reign " + e + " is below this journal's promise " + promised);
         }
@@ -476,8 +477,7 @@ public final class MemberJournal implements AutoCloseable {
             });
         } catch (IOException | RuntimeException x) {
             // A line this journal failed or refused: the sequencer counts it out of the in-sync set.
-            current = 0;
-            reignMembers = Set.of();
+            completed = Reign.NONE;
             throw x;
         }
     }
@@ -507,21 +507,21 @@ public final class MemberJournal implements AutoCloseable {
      */
     public synchronized void reigned(long e, Set<String> members) {
         if (initialized && !uncertain && epoch == e && promised == e) {
-            current = e;
-            reignMembers = Set.copyOf(members);
+            completed = new Reign(e, Set.copyOf(members));
         }
     }
 
     /**
-     * The cluster's members (their UUIDs) in the reign {@link #ready} counts, or none while it counts none; read
-     * without the lock, so a reader never waits for an append's force.
+     * The reign {@link #ready} counts, with its members, or {@link Reign#NONE} while it counts none; read without
+     * the lock, so a reader never waits for an append's force.
      */
-    public Set<String> reignMembers() {
-        return reignMembers;
+    public Reign completed() {
+        return completed;
     }
 
     /** Whether this journal holds the baseline of the reign the sequencer last completed, and every line since. */
     public synchronized boolean ready() {
+        long current = completed.epoch();
         return current > 0 && current == epoch && current == promised && initialized && !uncertain;
     }
 

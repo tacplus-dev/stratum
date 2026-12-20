@@ -73,9 +73,9 @@ import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.Redo
  * baseline, the sequencer tells every member that installed it that the reign
  * is complete; a member is ready while its journal holds that reign's baseline
  * and every line since ({@link MemberJournal#ready}). A member that misses that
- * call is told again under a backoff, a bounded number of times, while the reign
- * lasts and it stays in sync; no reign follows. The sequencer is ready on the
- * same rule for its own journal, and not while a reign is pending.
+ * call is told again under a backoff, until it is told, while the reign lasts and
+ * it stays in sync; no reign follows. The sequencer is ready on the same rule for
+ * its own journal, and not while a reign is pending.
  */
 public final class ReplicatedJournal implements RedoLog {
 
@@ -88,8 +88,6 @@ public final class ReplicatedJournal implements RedoLog {
     /** A baseline or a read crosses in chunks of about this many bytes. */
     static final int CHUNK_BYTES = 4 << 20;
     private static final long MAX_REIGN_BACKOFF_MS = 30_000;
-    /** How many times a member is told a reign is complete before it is left to the next reign. */
-    static final int REIGNED_TRIES = 5;
 
     private final HazelcastInstance hz;
     private final MemberJournal local;
@@ -202,6 +200,11 @@ public final class ReplicatedJournal implements RedoLog {
         boolean own;
         synchronized (this) {
             copies = inSync();
+            if (localInSync && !mustReign && readReign() == 0) {
+                // The cluster's members are no longer the reign's, and the membership listener has not run yet: the
+                // rows this write read may be in a partition a loss took (as reads, refused, stratum#110 review).
+                mustReign = true;
+            }
             own = localInSync && !mustReign;
         }
         if (!own) {
@@ -405,12 +408,14 @@ public final class ReplicatedJournal implements RedoLog {
     }
 
     /**
-     * Tells {@code p} again, after a backoff, that reign {@code e} is complete; {@code tries} calls have
-     * failed so far. Only while {@code e} is the current reign and {@code p} is still in sync in it.
+     * Tells {@code p} again, after a backoff (1 s, doubling up to 30 s), that reign {@code e} is complete;
+     * {@code tries} calls have failed so far. Until it is told, while {@code e} is the current reign and
+     * {@code p} is still in sync in it: its reads wait for it.
      */
     private void tellLater(long e, Peer p, int tries) {
         try {
-            retries.schedule(() -> tell(e, p, tries), 1_000L << (tries - 1), TimeUnit.MILLISECONDS);
+            retries.schedule(() -> tell(e, p, tries),
+                    Math.min(1_000L << Math.min(tries - 1, 5), MAX_REIGN_BACKOFF_MS), TimeUnit.MILLISECONDS);
         } catch (RejectedExecutionException closed) {
             // This journal is closed.
         }
@@ -427,11 +432,6 @@ public final class ReplicatedJournal implements RedoLog {
         if (call(p.member, JournalCall.reigned(e, members)) != null) {
             log.info("reign {}: member {} told the reign is complete after {} failed call(s)", e,
                     p.member.getAddress(), tries);
-            return;
-        }
-        if (tries + 1 >= REIGNED_TRIES) {
-            log.warn("reign {}: member {} could not be told the reign is complete in {} calls; it reports not"
-                    + " ready until a later reign reaches it", e, p.member.getAddress(), REIGNED_TRIES);
             return;
         }
         tellLater(e, p, tries + 1);
@@ -456,24 +456,27 @@ public final class ReplicatedJournal implements RedoLog {
     }
 
     /**
-     * Whether this member's journal holds the baseline of a reign the sequencer completed and the cluster's
-     * members are still exactly those that reign started with (stratum#110 review): any change, a member lost or
-     * joined, starts a reign that may rebuild the maps, and this answers no from the moment the member list
-     * changes, before the next reign's promise reaches this member and whatever the membership listeners have
-     * run. Takes no lock, so a reader never waits for an append's force.
+     * The reign this member's reads are served under (stratum#110 review): the epoch of the completed reign whose
+     * baseline this member's journal holds, while the cluster's members are still exactly those that reign
+     * started with; 0 otherwise. Any change, a member lost or joined, starts a reign that may rebuild the maps,
+     * and this answers 0 from the moment the member list changes, before the next reign's promise reaches this
+     * member and whatever the membership listeners have run. A read takes it before and checks it after: another
+     * epoch means a reign may have rebuilt the maps in between. A reign that rebuilds the maps always completes
+     * under a higher epoch (each promise is above every earlier one). Takes no lock, so a reader never waits for
+     * an append's force.
      */
-    public boolean reignMembersPresent() {
-        Set<String> reign = local.reignMembers();
+    public long readReign() {
+        MemberJournal.Reign reign = local.completed();
         Set<Member> now = hz.getCluster().getMembers();
-        if (reign.isEmpty() || now.size() != reign.size()) {
-            return false;
+        if (reign.members().isEmpty() || now.size() != reign.members().size()) {
+            return 0;
         }
         for (Member m : now) {
-            if (!reign.contains(m.getUuid().toString())) {
-                return false;
+            if (!reign.members().contains(m.getUuid().toString())) {
+                return 0;
             }
         }
-        return true;
+        return reign.epoch();
     }
 
     /** Schedules a status probe of the members outside the in-sync set ({@link #probe}), after the backoff. */
@@ -851,11 +854,9 @@ public final class ReplicatedJournal implements RedoLog {
                         for (byte[] b : payload) {
                             members.add(new String(b, StandardCharsets.UTF_8));
                         }
-                        if (members.isEmpty() && hz != null) {
-                            // A sequencer of an earlier build sends none: this member's own view of the cluster.
-                            for (Member m : hz.getCluster().getMembers()) {
-                                members.add(m.getUuid().toString());
-                            }
+                        if (members.isEmpty()) {
+                            // A reign always has members (the sequencer among them): one named none is not complete.
+                            throw new IOException("reign " + epoch + " was completed with no members");
                         }
                         j.reigned(epoch, members);
                         r.status = j.status();
