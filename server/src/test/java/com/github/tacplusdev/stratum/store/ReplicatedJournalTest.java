@@ -549,6 +549,84 @@ class ReplicatedJournalTest {
     // Claims
     // -----------------------------------------------------------------------
 
+    /**
+     * Restore quiesced copies onto empty directories after losing every original. Check the copy of each
+     * journal against the cut before a new reign can repair a stale member and hide an incomplete copy.
+     * This is the local half of stratum#87, not a CSI snapshot or a Kernel restore authorization.
+     */
+    @Test
+    @Timeout(300)
+    void restoreThreeCopiedClaimsFromTheSameBaselineAndTail() throws Exception {
+        startAll();
+        RecordStore first = settle().store;
+        long a = write(first, put(cert("a", 1)));
+        write(first, put(cert("gone", 2)));
+        for (Node n : new ArrayList<>(live)) {
+            stop(n);
+        }
+
+        // The next reign folds a and gone into the baseline. The delete and atomic Apply are in the tail.
+        List<Node> nodes = startAll();
+        Node seq = settle();
+        write(seq.store, delete("gone"));
+        var both = seq.store.apply(ops(insert(cert("b", 3)), insert(cert("c", 4))));
+        long c = both.getResults(1).getRevision();
+        var acked = Map.of("a", a, "b", both.getResults(0).getRevision(), "c", c);
+        assertEverywhere(acked);
+        var point = seq.journal.status();
+        var entries = seq.journal.entries();
+        for (Node n : nodes) {
+            stop(n);
+        }
+
+        Path backup = Files.createDirectory(root.resolve("backup"));
+        for (Node n : nodes) {
+            copyClaim(n.dir, Files.createDirectory(backup.resolve(n.dir.getFileName())));
+            deleteTree(n.dir);
+        }
+        for (Node n : nodes) {
+            Path saved = backup.resolve(n.dir.getFileName());
+            copyClaim(saved, n.dir);
+            if (n == seq) {
+                // A baseline without its tail may still open cleanly. It must not pass for this cut.
+                Path tail = tailOf(n.dir);
+                Files.delete(tail);
+                try (var stale = MemberJournal.open(n.dir, TENANT, MAX_LINE)) {
+                    assertTrue(stale.status().lastSeq() < point.lastSeq());
+                }
+                Files.copy(saved.resolve(tail.getFileName()), tail);
+            }
+            try (var restored = MemberJournal.open(n.dir, TENANT, MAX_LINE)) {
+                assertEquals(point, restored.status(), "member " + n.id);
+                assertEquals(entries, restored.entries(), "member " + n.id);
+            }
+        }
+
+        startAll();
+        assertEverywhere(acked);
+        for (Node n : live) {
+            assertEquals(cert("a", 1), n.hz.getMap(TYPE).get("a"));
+            assertEquals(cert("b", 3), n.hz.getMap(TYPE).get("b"));
+            assertEquals(cert("c", 4), n.hz.getMap(TYPE).get("c"));
+            assertNull(n.hz.getMap(TYPE).get("gone"));
+        }
+        assertTrue(write(settle().store, put(cert("d", 5))) > c);
+        // The restored members write to the replacement directories only.
+        for (Node n : nodes) {
+            try (var saved = MemberJournal.open(backup.resolve(n.dir.getFileName()), TENANT, MAX_LINE)) {
+                assertEquals(entries, saved.entries());
+            }
+        }
+    }
+
+    private static void copyClaim(Path from, Path to) throws IOException {
+        try (Stream<Path> files = Files.list(from)) {
+            for (Path file : files.toList()) {
+                Files.copy(file, to.resolve(file.getFileName()));
+            }
+        }
+    }
+
     @Test
     @Timeout(300)
     void anAckedWriteSurvivesLosingOneOfTheTwoClaimsThatHeldIt() throws Exception {
