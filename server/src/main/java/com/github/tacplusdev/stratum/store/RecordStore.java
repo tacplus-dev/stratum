@@ -344,6 +344,59 @@ public final class RecordStore {
         return c -> feed.deliverable(type, revisionOf.applyAsLong(c));
     }
 
+    /**
+     * The generated watch's per-delivery check for a snapshot item of {@code type} (tacplus#1321, asked right before
+     * each item is sent), for a snapshot whose watch resumes after {@code revision}; or null for a type with no
+     * deletion grace, none of whose rows expires.
+     *
+     * <p>While the row still holds the item's bytes, its stamp decides: the item is rejected once the store's time
+     * has reached the row's deadline (the stamp plus the grace). Once the row has changed since the snapshot read
+     * it, the item is rejected when the row is gone (a purge, whose change may not have reached this member's feed
+     * yet: the stamp goes with the row), when this member's feed does not hold the row's latest change yet, or when
+     * a change of the row after the snapshot has expired ({@link ChangeFeed#itemDeliverable}) or the row's current
+     * stamp has. A clock that cannot tell rejects any item whose row can expire. A fresh snapshot reads the rows'
+     * current bytes, so none of this rejects it for good.
+     *
+     * <p>Every delete removes the row, then its revision, then its stamp, and every write sets the row and its
+     * revision before its stamp, so the stamp is read first. It reads the row's stamp and row (and, once it has
+     * changed, its revision) from the maps for every item, and does not wait for the journal's floor: rejecting
+     * reveals nothing. A type this store does not hold is refused, never left unchecked.
+     */
+    public <T extends Message> Predicate<T> itemDeliverable(String type, long revision) {
+        RecordType t = types.byName(type);
+        if (t == null) {
+            throw new IllegalArgumentException("this store holds no record type " + type);
+        }
+        if (!t.hasDeletionGrace()) {
+            return null;
+        }
+        return item -> {
+            EntryId id = new EntryId(type, t.keyOf(item));
+            String key = revisionKey(id);
+            Long stamp = stamps.get(key);
+            Message current = map(t).get(id.mapKey());
+            if (!item.equals(current)) {
+                if (current == null) {
+                    return false;
+                }
+                Long latest = revisions.get(key);
+                if (latest == null || latest > feed.lastRevision(type)
+                        || !feed.itemDeliverable(type, id.mapKey(), revision)) {
+                    return false;
+                }
+            }
+            long deadline = stamp == null ? 0 : t.stampDeadline(stamp);
+            if (deadline == 0) {
+                return true;
+            }
+            try {
+                return clock() < deadline;
+            } catch (RuntimeException invalidClock) {
+                return false;
+            }
+        };
+    }
+
     /** Whether this member is the one that writes the journal. */
     public boolean isSequencer() {
         Set<Member> members = hz.getCluster().getMembers();
@@ -415,16 +468,29 @@ public final class RecordStore {
         }
     }
 
-    /** Capture a namespace-free Watch snapshot with its revision from the same pinned reader. */
+    /**
+     * Capture a namespace-free Watch snapshot with its revision: from the same pinned reader on the disk tier;
+     * over the resident maps, from the rows' revisions, capped at the last revision applied before the scan.
+     */
     public <T extends Message> long scanSnapshot(String name, Class<T> rowClass, List<T> snapshot) {
         AtomicLong cursor = new AtomicLong(feed.lastRevision(name));
-        scan(name, rowClass, row -> true, snapshot::add, cursor);
         RecordType type = types.byName(name);
-        if (localIndex == null || type.durability() == Durability.DURABILITY_MEMORY) {
-            // Map-backed records retain their existing post-scan revision lookup.
+        boolean resident = type != null
+                && (localIndex == null || type.durability() == Durability.DURABILITY_MEMORY);
+        // Writes apply in revision order, each sets its rows before the last revision, and a replay sets it once
+        // its rows are in: every change at or below the last revision read here is in the maps the scan reads.
+        long applied = resident ? meta.getOrDefault(LAST_REVISION, 0L) : 0;
+        scan(name, rowClass, row -> true, snapshot::add, cursor);
+        if (resident) {
+            // Map-backed records raise the cursor to their rows' revisions, which this member's feed may not have
+            // delivered (a replay, a member that joined later), read after the scan. Capped at the last revision
+            // applied before it: a row's revision past that may be a change that landed after the scan read the
+            // row, which the watch would then skip (stratum#89). The feed hands such a change on.
+            long rows = 0;
             for (T row : snapshot) {
-                cursor.accumulateAndGet(revision(name, type.keyOf(row)), Math::max);
+                rows = Math.max(rows, revision(name, type.keyOf(row)));
             }
+            cursor.accumulateAndGet(Math.min(applied, rows), Math::max);
         }
         return cursor.get();
     }

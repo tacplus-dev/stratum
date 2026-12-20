@@ -388,9 +388,26 @@ class RecordSoftDeleteTest {
     void everyChangeWatchAsksTheFeedRightBeforeEachDelivery(@TempDir Path dir) throws IOException {
         for (var body : List.of(MARKED_BODY, UNMARKED_BODY)) {
             String watch = bodyOf(generate(Files.createTempDirectory(dir, "type"), body), "watchDemoEventChanges");
-            // The store passes no check for a type with no grace (RecordStore.deliverable).
+            // The store passes no check for a type with no grace (RecordStore.deliverable, .itemDeliverable).
+            // Snapshot items are checked too (tacplus#1321), against changes after the snapshot's revision.
             assertTrue(watch.contains("                }), null, null,\n"
-                    + "                store.deliverable(\"demo.DemoEvent\", Demoquery.DemoEventWatchChange::getRevision));"),
+                    + "                store.deliverable(\"demo.DemoEvent\", Demoquery.DemoEventWatchChange::getRevision),\n"
+                    + "                store.itemDeliverable(\"demo.DemoEvent\", revision));"),
+                    watch);
+        }
+    }
+
+    @Test
+    void theQueryHandleWatchAsksAboutEachSnapshotItem(@TempDir Path dir) throws IOException {
+        for (var body : List.of(MARKED_BODY, UNMARKED_BODY)) {
+            String watch = bodyOf(generate(Files.createTempDirectory(dir, "type"), body), "watchDemoEvent");
+            // A snapshot and no changes: each item is asked about against the feed revision read before the scan
+            // (tacplus#1321). The store passes no check for a type with no grace.
+            int read = watch.indexOf("        long revision = store().feed().lastRevision(\"demo.DemoEvent\");\n");
+            assertTrue(read >= 0 && read < watch.indexOf("store().scan("), watch);
+            assertTrue(watch.contains("                () -> java.util.Collections.<Demoquery.DemoEventWatchChange>"
+                    + "emptyIterator(),\n"
+                    + "                null, null, null, store().itemDeliverable(\"demo.DemoEvent\", revision));"),
                     watch);
         }
     }

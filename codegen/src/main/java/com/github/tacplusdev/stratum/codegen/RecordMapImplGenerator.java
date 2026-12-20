@@ -522,17 +522,23 @@ public final class RecordMapImplGenerator {
             // These piggyback on the query handle; a filterless record has no
             // query to watch, so the generated interface omits them.
             if (hasFilter) {
-                // watch<T> — snapshot of matching records + live change stream.
+                // watch<T> — snapshot of matching records, no changes.
+                // The watch runtime asks about each item right before it sends
+                // it, against the row's stamp and the row's changes after the
+                // feed revision read before the scan (tacplus#1321). The store
+                // passes no check for a type with no grace.
                 w.println();
                 overrideUnlessPrivate(w, e);
                 w.println("    public " + COLLECTION_RUNTIME + ".WatchSource<" + fqn + ", " + msgs + "." + t + "WatchChange> " + lower("Watch" + t)
                         + "(Caller caller, " + msgs + ".QueryHandle req) throws ProtoException {");
                 w.println(bindFilter);
+                w.println("        long revision = store().feed().lastRevision(\"" + e.fullName() + "\");");
                 w.println("        java.util.List<" + fqn + "> matches = new ArrayList<>();");
                 w.println(matchScan);
                 w.println("        return new " + COLLECTION_RUNTIME + ".WatchSource<>(");
                 w.println("                \"recordmap." + lower(t) + "\", matches.iterator(), 0L,");
-                w.println("                () -> java.util.Collections.<" + msgs + "." + t + "WatchChange>emptyIterator());");
+                w.println("                () -> java.util.Collections.<" + msgs + "." + t + "WatchChange>emptyIterator(),");
+                w.println("                null, null, null, store().itemDeliverable(\"" + e.fullName() + "\", revision));");
                 w.println("    }");
 
                 // subscribe<T>Count — live count on each matching add/evict.
@@ -653,7 +659,9 @@ public final class RecordMapImplGenerator {
         // again right before it hands each change to a watcher, replays from
         // its buffer included, and relists a watcher instead of delivering a
         // change at or before a soft deletion past its deadline (stratum#89,
-        // tacplus#1303). The store passes no check for a type with no grace.
+        // tacplus#1303). It asks the same about each snapshot item, against the
+        // row's stamp and the row's changes after the snapshot's revision
+        // (tacplus#1321). The store passes no check for a type with no grace.
         w.println();
         w.println("    @Override");
         w.println("    public " + COLLECTION_RUNTIME + ".WatchSource<" + fqn + ", " + msgs + "." + t + "WatchChange> "
@@ -665,10 +673,13 @@ public final class RecordMapImplGenerator {
             // Every entry: the record has no namespace, and all of it is this
             // instance's tenant's. The store's own config push feed calls this
             // with no caller (tacplus#927) and puts each entry at the snapshot's
-            // revision, which must be at least the entry's own: after a replay,
-            // or on a member that joined after the write, this member's feed has
-            // delivered none of them and its last revision is 0, which a
-            // publisher refuses.
+            // revision. After a replay, or on a member that joined after the
+            // write, this member's feed has delivered none of them and its last
+            // revision is 0, which a publisher refuses, so the store raises it to
+            // the entries' own revisions, but no higher than the last revision
+            // applied before the scan (RecordStore.scanSnapshot): an entry that
+            // changed during the scan may be above it, and the feed hands that
+            // change on.
             w.println("        long generation = store.feed().generation();");
             w.println("        java.util.List<" + fqn + "> snapshot = new ArrayList<>();");
             w.println("        long revision = store.watchRevision(\"" + e.fullName() + "\", req.getFromRevision(),");
@@ -701,7 +712,8 @@ public final class RecordMapImplGenerator {
                 + " does not parse\", ex);");
         w.println("                    }");
         w.println("                }), null, null,");
-        w.println("                store.deliverable(\"" + e.fullName() + "\", " + msgs + "." + t + "WatchChange::getRevision));");
+        w.println("                store.deliverable(\"" + e.fullName() + "\", " + msgs + "." + t + "WatchChange::getRevision),");
+        w.println("                store.itemDeliverable(\"" + e.fullName() + "\", revision));");
         w.println("    }");
     }
 
