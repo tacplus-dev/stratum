@@ -76,7 +76,14 @@ Stratum serves the record and tacplus generates the feed and publisher.
   a `tenant_slice_field`, and a `ConfigPushFeed` that watches `WatchTenantSliceRecordChanges` with no caller,
   routed to the instance's own tid. Each entry of the watch's snapshot is pushed at the snapshot's revision,
   which is at least the entry's own (also on a member that replayed the entry or joined after it was
-  written); then each acked write at its revision, and a delete as `absent`.
+  written); then each acked write at its revision, and a delete as `absent`. The snapshot's revision is also
+  at least the store's last applied revision, so after the last slice is deleted every member's empty
+  snapshot is at a positive revision, also after a full restart, and the feed removes each registered slice
+  it does not hold (tacplus#1277). When the store ends the watch (a reign, a gap, shutdown) the feed watches
+  again on the reconnect schedule without waiting for a write. While a reign is pending or under way the
+  member refuses the watch (UNAVAILABLE) and the feed retries, so it does not push a snapshot that is missing
+  slices a loss of partitions took from the maps (docs/DURABILITY.md, Reads wait for the reign, for what is
+  still open).
 - The publisher holds one `configpush.ConfigPush/Push` stream to each owner it holds a slice for, on a
   connection to the owner's label with a token for that owner. A stream opens with a snapshot; after any end
   (a break, the owner's restart, a refusal) it reopens on the reconnect schedule (0.5s doubling to 30s,

@@ -11,6 +11,7 @@ import static com.github.tacplusdev.stratum.store.RecordStoreTest.put;
 import static com.github.tacplusdev.stratum.store.RecordStoreTest.write;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -24,6 +25,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -48,10 +50,16 @@ import com.hazelcast.config.Config;
 import com.hazelcast.core.Hazelcast;
 import com.hazelcast.core.HazelcastInstance;
 
+import com.github.tacplusdev.stratum.StratumRecordMaps;
 import com.github.tacplusdev.stratum.StratumRecordTypes;
+import com.github.tacplusdev.stratum.StratumStores;
 import com.github.tacplusdev.stratum.hazelcast.MemberNetwork;
 import com.github.tacplusdev.stratum.hazelcast.StratumMapConfig;
+import com.github.tacplusdev.stratum.model.chassis.backoff.Backoff;
+import com.github.tacplusdev.stratum.model.chassis.configpush.ConfigPushFeed;
+import com.github.tacplusdev.stratum.model.chassis.configpush.ConfigPushPublisher;
 import com.github.tacplusdev.stratum.model.types.services.letsencrypt.Letsencrypt.LetsEncryptCert;
+import com.github.tacplusdev.stratum.model.types.sys.configpush.Configpush;
 import com.github.tacplusdev.stratum.model.types.sys.errors.ProtoException;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoAppend;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoChange;
@@ -79,6 +87,8 @@ class ReplicatedJournalTest {
 
     private final String cluster = "stratum-journal-" + UUID.randomUUID();
     private final List<Node> live = new ArrayList<>();
+    /** Synchronous backups per map for the members a test starts. */
+    private int backups = 1;
 
     /** One member: its journal directory, its journal, its Hazelcast member and its store. */
     private final class Node {
@@ -151,8 +161,8 @@ class ReplicatedJournalTest {
                 throw new UncheckedIOException(new IOException("injected disk failure"));
             }
         });
-        Config cfg = StratumMapConfig.build(TENANT, MemberNetwork.alone(new InetSocketAddress("127.0.0.1", 5701)), 1,
-                null);
+        Config cfg = StratumMapConfig.build(TENANT, MemberNetwork.alone(new InetSocketAddress("127.0.0.1", 5701)),
+                backups, null);
         cfg.setClusterName(cluster);
         cfg.getNetworkConfig().getMemberAddressProviderConfig().setEnabled(false);
         cfg.getNetworkConfig().setPort(5901).setPortAutoIncrement(true);
@@ -997,6 +1007,378 @@ class ReplicatedJournalTest {
                 .addChanges(RedoChange.newBuilder().setRecordType(TYPE)
                         .setKey(StratumRecordTypes.letsEncryptCertKey("k" + seq)).setOp(RedoOp.REDO_OP_PUT)
                         .setValue(cert("k" + seq, 1).toByteString()).setRevision(seq)).build();
+    }
+
+    // -----------------------------------------------------------------------
+    // Watch continuity across members and restarts (tacplus#1277)
+    // -----------------------------------------------------------------------
+
+    private static final String SLICE = StratumRecordTypes.CONFIGPUSH_TENANT_SLICE_RECORD.fullName();
+
+    /** The generated plane over {@code n}'s store, as the generated ServiceManager builds it. */
+    private static StratumRecordMaps plane(Node n) {
+        StratumStores stores = new StratumStores(n.hz);
+        Map<String, StratumRecordMaps.Handle> registry = new ConcurrentHashMap<>();
+        return new StratumRecordMaps(() -> stores, () -> n.store, () -> registry);
+    }
+
+    /** {@code open}, retried while the member does not serve reads yet (UNAVAILABLE), as a watcher retries. */
+    private static <T> T whenReadable(java.util.concurrent.Callable<T> open) throws Exception {
+        long deadline = System.currentTimeMillis() + 60_000;
+        while (true) {
+            try {
+                return open.call();
+            } catch (ProtoException e) {
+                if (e.getCode() != ProtoException.UNAVAILABLE || System.currentTimeMillis() > deadline) {
+                    throw e;
+                }
+                Thread.sleep(50);
+            }
+        }
+    }
+
+    /** Creates slice field 1 through the slice writer on {@code s}; its revision. */
+    private static long createSlice(RecordStore s) {
+        return new TenantSliceWriter(() -> s).createTenantSliceRecord(null,
+                Configpush.CreateTenantSliceRecordRequest.newBuilder()
+                        .setItem(Configpush.TenantSliceRecord.newBuilder().setSliceField(1)
+                                .setValue(com.google.protobuf.ByteString.copyFromUtf8("settings")))
+                        .setTargetTenant(TENANT).build()).getRevision();
+    }
+
+    /**
+     * After the last row of a type is deleted, the generated Watch&lt;T&gt;Changes on every member answers with an
+     * empty snapshot (an iterator, never null) at a revision no lower than the deletion, so a receiver may drop
+     * what it holds that the snapshot does not. The same after a full stop and restart of all three members,
+     * where no member's change feed has delivered anything yet: at revision 0 a receiver keeps what it holds
+     * (tacplus#1285), and a deleted row would outlive the restart. Both shapes of the generated watch: the
+     * namespace-free config push record, which the store's own feed watches, and a namespaced record.
+     */
+    @Test
+    @Timeout(300)
+    void afterTheLastRowIsDeletedEveryMembersSnapshotIsEmptyAtAPositiveRevisionAlsoAfterAFullRestart()
+            throws Exception {
+        List<Node> nodes = startAll();
+        Node seq = settle();
+        long created = createSlice(seq.store);
+        long sliceGone = new TenantSliceWriter(() -> seq.store).deleteTenantSliceRecord(null,
+                Configpush.DeleteTenantSliceRecordRequest.newBuilder().setSliceField(1)
+                        .setExpectedRevision(created).setTargetTenant(TENANT).build()).getRevision();
+        write(seq.store, put(cert("a", 1)));
+        long certGone = write(seq.store, delete("a"));
+        for (Node n : live) {
+            waitFor(() -> n.store.feed().lastRevision(TYPE) >= certGone);
+        }
+        assertEverySnapshotIsEmptyFrom(sliceGone, certGone, "");
+
+        for (Node n : new ArrayList<>(live)) {
+            stop(n);
+        }
+        for (Node n : nodes) {
+            restart(n);
+        }
+        settle();
+        assertEverySnapshotIsEmptyFrom(sliceGone, certGone, " after a full restart");
+    }
+
+    private void assertEverySnapshotIsEmptyFrom(long sliceGone, long certGone, String when) throws Exception {
+        for (Node n : live) {
+            StratumRecordMaps plane = plane(n);
+            String member = "member " + n.id + when;
+            var slices = whenReadable(() -> plane.watchTenantSliceRecordChanges(null,
+                    Query.WatchTenantSliceRecordChangesRequest.newBuilder().setTargetTenant(TENANT).build()));
+            assertNotNull(slices.snapshot, member + ": an empty snapshot is an iterator, never null");
+            assertFalse(slices.snapshot.hasNext(), member + ": the slice was deleted");
+            assertTrue(slices.revision >= sliceGone,
+                    member + ": the slices' snapshot is at " + slices.revision + ", the deletion at " + sliceGone);
+            var certs = whenReadable(() -> plane.watchLetsEncryptCertChanges(null,
+                    Query.WatchLetsEncryptCertChangesRequest.newBuilder()
+                            .setNamespace(cert("a", 1).getNamespace()).build()));
+            assertNotNull(certs.snapshot, member + ": an empty snapshot is an iterator, never null");
+            assertFalse(certs.snapshot.hasNext(), member + ": the cert was deleted");
+            assertTrue(certs.revision >= certGone,
+                    member + ": the certs' snapshot is at " + certs.revision + ", the deletion at " + certGone);
+        }
+    }
+
+    /**
+     * The store's own config push feed watches again once its watch ends, with no write to wake it. A reign
+     * after the sequencer leaves rebuilds the maps and ends every watch on every member, and each surviving
+     * member's feed (the generated ConfigPushFeed over the generated plane, wired as the generated
+     * ServiceManager wires it) opens a new watch with a complete snapshot and holds exactly one subscription
+     * of the store's feed: the ended one is closed. Nothing is written after the feeds start.
+     */
+    @Test
+    @Timeout(300)
+    void anIdleInternalFeedWatchesAgainWhenAReignEndsItsWatch() throws Exception {
+        List<Node> nodes = startAll();
+        Node seq = settle();
+        long created = createSlice(seq.store);
+        // The change topic is ordered: once every member delivers this write, every earlier reign's reset has
+        // reached its feed too, so only the reign below ends the feeds' watches.
+        for (Node n : live) {
+            waitFor(() -> n.store.feed().lastRevision(SLICE) >= created);
+        }
+        ConfigPushPublisher publisher = new ConfigPushPublisher(Map.of(),
+                (owner, acks) -> { throw new AssertionError("no owner is registered"); }, (task, delay) -> { });
+        Map<Integer, List<Long>> watched = new ConcurrentHashMap<>();
+        List<ConfigPushFeed> feeds = new ArrayList<>();
+        try {
+            for (Node n : nodes) {
+                List<Long> revisions = new java.util.concurrent.CopyOnWriteArrayList<>();
+                watched.put(n.id, revisions);
+                ConfigPushFeed feed = feed(n, publisher, revisions);
+                feeds.add(feed);
+                feed.start();
+            }
+            Map<Integer, Integer> before = new LinkedHashMap<>();
+            for (Node n : nodes) {
+                waitFor(() -> !watched.get(n.id).isEmpty() && n.store.feed().watchers() == 1);
+                before.put(n.id, watched.get(n.id).size());
+            }
+
+            stop(seq);
+            settle(2, 2);
+            for (Node n : live) {
+                List<Long> revisions = watched.get(n.id);
+                waitFor(() -> revisions.size() > before.get(n.id) && n.store.feed().watchers() == 1);
+                long last = revisions.get(revisions.size() - 1);
+                assertTrue(last >= created, "member " + n.id + "'s new watch's snapshot is at " + last);
+            }
+        } finally {
+            feeds.forEach(ConfigPushFeed::close);
+            publisher.close();
+        }
+    }
+
+    /**
+     * A member's snapshot revision is the last applied revision read before its scan, never one read after it: a
+     * write applied while another member scans is above that member's snapshot revision, so the watch hands it on
+     * after the snapshot instead of skipping it.
+     */
+    @Test
+    @Timeout(180)
+    void aWriteAppliedDuringAnotherMembersScanIsAboveThatMembersSnapshotRevision() throws Exception {
+        startAll();
+        Node seq = settle();
+        Node peer = live.stream().filter(n -> n != seq).findFirst().orElseThrow();
+        long before = write(seq.store, put(cert("a", 1)));
+        long[] landed = new long[1];
+        long revision = peer.store.watchRevision(TYPE, 0, () -> {
+            landed[0] = write(seq.store, put(cert("b", 2)));
+            return 0;
+        });
+        assertTrue(revision >= before, "the snapshot is at " + revision + ", the write before it at " + before);
+        assertTrue(revision < landed[0], "the snapshot is at " + revision + ", the write during its scan at "
+                + landed[0] + ": the watch would skip that write");
+    }
+
+    /**
+     * While a reign has not rebuilt the maps, no member serves a read. Two members crash at once, so with one
+     * backup the maps lose the partitions only they held, while stratum.meta can keep the last applied revision
+     * and the replayed mark. A member that joins on a new, empty claim makes no read quorum with the survivor, so
+     * the reign that would rebuild the maps cannot run yet. Neither member may answer a watch with a snapshot
+     * that is missing rows, at a positive revision (a tacplus#1285 receiver drops the missing rows and keeps that
+     * revision), or a Get with NOT_FOUND for a row that is only lost. Each refuses UNAVAILABLE, which the
+     * generated watcher retries, until the reign's replay has completed. Then every member serves every row.
+     */
+    @Test
+    @Timeout(300)
+    void noMemberServesAReadWhileTheMapsAwaitTheReignThatRebuildsThem() throws Exception {
+        List<Node> nodes = startAll();
+        Node seq = settle();
+        Map<String, Long> acked = new LinkedHashMap<>();
+        for (int i = 0; i < 40; i++) {
+            acked.put("r" + i, write(seq.store, put(cert("r" + i, i + 1))));
+        }
+        // Once the partitions have migrated off the first member, the survivor owns the replayed mark's partition,
+        // so the mark outlives the loss and a member that joins finds the store replayed.
+        waitFor(() -> balanced(seq));
+        java.util.UUID owner = seq.hz.getPartitionService().getPartition(RecordStore.REPLAYED).getOwner().getUuid();
+        Node survivor = nodes.stream().filter(n -> n.hz.getCluster().getLocalMember().getUuid().equals(owner))
+                .findFirst().orElseThrow();
+        List<Node> lost = nodes.stream().filter(n -> n != survivor).toList();
+        for (Node n : lost) {
+            kill(n);
+        }
+        waitFor(() -> survivor.hz.getCluster().getMembers().size() == 1);
+        waitFor(() -> survivor.hz.getMap(TYPE).size() < acked.size());
+        List<String> missing = acked.keySet().stream().filter(k -> survivor.hz.getMap(TYPE).get(k) == null).toList();
+        deleteTree(lost.get(0).dir);
+        Node joined = restart(lost.get(0));
+        waitFor(() -> survivor.hz.getCluster().getMembers().size() == 2
+                && joined.hz.getCluster().getMembers().size() == 2);
+
+        assertNoReadServed(List.of(Map.entry(survivor, "the survivor"),
+                Map.entry(joined, "the member on an empty claim")), survivor, acked, missing);
+
+        restart(lost.get(1));
+        settle();
+        assertEveryRowServed(acked, missing);
+    }
+
+    /**
+     * With no backup (STRATUM_BACKUP_COUNT=0, which is supported), one member's crash loses its partitions. The
+     * member that outlives it and is not the sequencer refuses reads as soon as the cluster's members change,
+     * though its journal still holds the last completed reign until the next reign's promise reaches it, and so
+     * does the sequencer, whatever its membership listener has run (by the time the member count is 2 it may
+     * have run, so the peer's legs carry the proof); a watch whose scan the crash lands in is refused too. These
+     * tests run no keeper, so no reign starts and the window stays open until the crashed member returns.
+     */
+    @Test
+    @Timeout(300)
+    void withNoBackupTheMembersThatOutliveACrashServeNoReadBeforeTheNextReign() throws Exception {
+        backups = 0;
+        List<Node> nodes = startAll();
+        Node seq = settle();
+        Map<String, Long> acked = new LinkedHashMap<>();
+        for (int i = 0; i < 40; i++) {
+            acked.put("r" + i, write(seq.store, put(cert("r" + i, i + 1))));
+        }
+        // Once the partitions have migrated off the first member, the crashed member owns some and not the
+        // replayed mark's, so the mark outlives the crash.
+        waitFor(() -> balanced(seq));
+        java.util.UUID owner = seq.hz.getPartitionService().getPartition(RecordStore.REPLAYED).getOwner().getUuid();
+        Node crashed = nodes.stream().filter(n -> n != seq && !n.hz.getCluster().getLocalMember().getUuid()
+                .equals(owner)).findFirst().orElseThrow();
+        Node peer = nodes.stream().filter(n -> n != seq && n != crashed).findFirst().orElseThrow();
+        // The crash lands while the peer's watch scans: the snapshot is refused after the scan.
+        ProtoException midScan = assertThrows(ProtoException.class, () -> peer.store.watchRevision(TYPE, 0, () -> {
+            kill(crashed);
+            try {
+                waitFor(() -> peer.hz.getCluster().getMembers().size() == 2 && seq.hz.getMap(TYPE).size() < 40);
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+            return 0;
+        }));
+        assertEquals(ProtoException.UNAVAILABLE, midScan.getCode(), "a watch whose scan a crash lands in");
+        waitFor(() -> seq.hz.getCluster().getMembers().size() == 2);
+        List<String> missing = acked.keySet().stream().filter(k -> seq.hz.getMap(TYPE).get(k) == null).toList();
+        assertTrue(peer.log.ready(), "no reign's promise has reached the peer");
+        assertNoReadServed(List.of(Map.entry(peer, "the peer"), Map.entry(seq, "the sequencer")), seq, acked, missing);
+
+        restart(crashed);
+        settle();
+        assertEveryRowServed(acked, missing);
+    }
+
+    /**
+     * Each of {@code members} refuses (UNAVAILABLE) a watch of the certs, a watch of the slices and a Get of the
+     * first of the {@code missing} rows, which the maps lost; {@code holder} holds the replayed mark.
+     */
+    private static void assertNoReadServed(List<Map.Entry<Node, String>> members, Node holder,
+            Map<String, Long> acked, List<String> missing) {
+        String ns = cert("a", 1).getNamespace();
+        String gone = missing.get(0);
+        List<String> expected = new ArrayList<>();
+        List<String> served = new ArrayList<>();
+        for (Map.Entry<Node, String> e : members) {
+            Node n = e.getKey();
+            String member = e.getValue();
+            StratumRecordMaps plane = plane(n);
+            expected.add(member + ": UNAVAILABLE, UNAVAILABLE, UNAVAILABLE");
+            served.add(member + ": " + answer(() -> {
+                var w = plane.watchLetsEncryptCertChanges(null,
+                        Query.WatchLetsEncryptCertChangesRequest.newBuilder().setNamespace(ns).build());
+                int rows = 0;
+                for (Iterator<LetsEncryptCert> it = w.snapshot; it.hasNext(); it.next()) {
+                    rows++;
+                }
+                return "a snapshot of " + rows + " of " + acked.size() + " rows at revision " + w.revision;
+            }) + ", " + answer(() -> "a slice snapshot at revision " + plane.watchTenantSliceRecordChanges(null,
+                    Query.WatchTenantSliceRecordChangesRequest.newBuilder().setTargetTenant(TENANT).build()).revision)
+                    + ", " + answer(() -> "lost row " + gone + " at revision " + n.store.get(TYPE,
+                    StratumRecordTypes.letsEncryptCertKey(gone), ns, "").revision));
+        }
+        com.hazelcast.map.IMap<String, Long> meta = holder.hz.getMap(RecordStore.META_MAP);
+        assertEquals(expected, served, "the meta map holds the replayed mark " + meta.get(RecordStore.REPLAYED)
+                + " and the last revision " + meta.get(RecordStore.LAST_REVISION) + " ("
+                + java.util.Collections.max(acked.values()) + " applied)");
+    }
+
+    /** Every live member serves a watch snapshot of every acked row, at or above the last, and Gets the lost ones. */
+    private void assertEveryRowServed(Map<String, Long> acked, List<String> missing) throws Exception {
+        String ns = cert("a", 1).getNamespace();
+        long last = java.util.Collections.max(acked.values());
+        for (Node n : live) {
+            StratumRecordMaps plane = plane(n);
+            var w = whenReadable(() -> plane.watchLetsEncryptCertChanges(null,
+                    Query.WatchLetsEncryptCertChangesRequest.newBuilder().setNamespace(ns).build()));
+            int rows = 0;
+            for (Iterator<LetsEncryptCert> it = w.snapshot; it.hasNext(); it.next()) {
+                rows++;
+            }
+            assertEquals(acked.size(), rows, "member " + n.id + " after the reign");
+            assertTrue(w.revision >= last, "member " + n.id + ": the snapshot is at " + w.revision);
+            for (String k : missing) {
+                assertEquals(acked.get(k), n.store.get(TYPE, StratumRecordTypes.letsEncryptCertKey(k), ns, "").revision,
+                        "member " + n.id + ", row " + k);
+            }
+        }
+    }
+
+    /** Whether every member of {@code n}'s cluster owns a partition and no migration is under way. */
+    private static boolean balanced(Node n) {
+        java.util.Set<java.util.UUID> owners = new java.util.HashSet<>();
+        for (com.hazelcast.partition.Partition p : n.hz.getPartitionService().getPartitions()) {
+            if (p.getOwner() != null) {
+                owners.add(p.getOwner().getUuid());
+            }
+        }
+        return owners.size() == n.hz.getCluster().getMembers().size() && n.hz.getPartitionService().isClusterSafe();
+    }
+
+    /** What {@code read} served, or the code it was refused with (as a name, for UNAVAILABLE and NOT_FOUND). */
+    private static String answer(java.util.function.Supplier<String> read) {
+        try {
+            return read.get();
+        } catch (ProtoException e) {
+            if (e.getCode() == ProtoException.UNAVAILABLE) {
+                return "UNAVAILABLE";
+            }
+            if (e.getCode() == ProtoException.NOT_FOUND) {
+                return "NOT_FOUND";
+            }
+            return "code " + e.getCode() + ": " + e.getMessage();
+        }
+    }
+
+    /**
+     * The generated ConfigPushFeed over {@code n}'s generated plane, wired as the generated ServiceManager wires
+     * it (no caller, the instance's own tid, the subscription closed with the watch); each watch it opens adds
+     * its snapshot's revision to {@code revisions}. The generated ServiceManager builds its feed inline, with no
+     * factory a test can call, so this mirrors that wiring (as TenantSliceRecordPushTest does).
+     */
+    private static ConfigPushFeed feed(Node n, ConfigPushPublisher publisher, List<Long> revisions) {
+        StratumRecordMaps plane = plane(n);
+        return new ConfigPushFeed(publisher, () -> {
+            var src = plane.watchTenantSliceRecordChanges(null,
+                    Query.WatchTenantSliceRecordChangesRequest.newBuilder().setTargetTenant(TENANT).build());
+            Iterator<Query.TenantSliceRecordWatchChange> changes = src.changes == null ? null : src.changes.get();
+            revisions.add(src.revision);
+            final class SliceChanges implements Iterator<ConfigPushFeed.Change>, AutoCloseable {
+                @Override
+                public boolean hasNext() {
+                    return changes.hasNext();
+                }
+
+                @Override
+                public ConfigPushFeed.Change next() {
+                    Query.TenantSliceRecordWatchChange c = changes.next();
+                    return new ConfigPushFeed.Change(c.getItem(), c.getRevision(),
+                            c.getType() == Query.RecordChangeType.RECORD_CHANGE_TYPE_DELETE);
+                }
+
+                @Override
+                public void close() throws Exception {
+                    if (changes instanceof AutoCloseable subscription) {
+                        subscription.close();
+                    }
+                }
+            }
+            return new ConfigPushFeed.Source(src.snapshot, src.revision, changes == null ? null : new SliceChanges());
+        }, Backoff.THREAD_SLEEPER);
     }
 
     // -----------------------------------------------------------------------
