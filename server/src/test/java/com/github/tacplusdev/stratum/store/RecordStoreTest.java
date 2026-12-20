@@ -2201,22 +2201,6 @@ class RecordStoreTest {
     }
 
     @Test
-    void localRemoteRefusalDoesNotSequence(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume) throws Exception {
-        RecordStore s = started(new LocalRedoLog(volume));
-        long first = write(s, insert(cert("a", 1)));
-        long next = s.nextSeq();
-        var remote = ops(put(cert("b", 2))).toBuilder()
-                .setDurability(Query.RecordDurability.RECORD_DURABILITY_REMOTE).build();
-        assertEquals(ProtoException.FAILED_PRECONDITION, code(() -> s.apply(remote)));
-        assertEquals(next, s.nextSeq());
-        assertTrue(s.inSync());
-        assertTrue(s.readable());
-        assertNull(rows(s).get("b"));
-        assertEquals(first + 1, write(s, replace(cert("a", 3), first)));
-        assertEquals(next + 1, s.nextSeq());
-    }
-
-    @Test
     void localRevisionSurvivesEviction(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume) throws Exception {
         RecordStore s = started(new LocalRedoLog(volume));
         var key = StratumRecordTypes.letsEncryptCertKey("a");
@@ -2771,15 +2755,6 @@ class RecordStoreTest {
     }
 
     @Test
-    void remoteIsRefusedWhileTheRedoHasNoSecondSite() throws Exception {
-        RecordStore s = started(new InMemoryRedoLog());
-        Query.RecordApplyRequest remote = ops(put(cert("a", 1))).toBuilder()
-                .setDurability(Query.RecordDurability.RECORD_DURABILITY_REMOTE).build();
-        assertEquals(ProtoException.FAILED_PRECONDITION, code(() -> s.apply(remote)));
-        assertNull(rows(s).get("a"));
-    }
-
-    @Test
     void readsAndWritesAreRefusedUntilTheStoreHasReplayed() throws Exception {
         InMemoryRedoLog redo = new InMemoryRedoLog();
         redo.setReachable(false);
@@ -2885,12 +2860,22 @@ class RecordStoreTest {
         String deleteTrace = "R7D9Zkbp2qW0UjcJsQ5xHg";
         var create = Configpush.CreateTenantSliceRecordRequest.newBuilder()
                 .setItem(item).setTargetTenant("acme0001").setTraceId(createTrace).build();
-        writer.createTenantSliceRecord(null, create);
+        long created = writer.createTenantSliceRecord(null, create).getRevision();
         assertEquals(ProtoException.ALREADY_EXISTS, code(() -> writer.createTenantSliceRecord(null, create)));
-        writer.updateTenantSliceRecord(null, Configpush.UpdateTenantSliceRecordRequest.newBuilder()
-                .setItem(item).setTargetTenant("acme0001").setTraceId(updateTrace).build());
-        writer.deleteTenantSliceRecord(null, Configpush.DeleteTenantSliceRecordRequest.newBuilder()
-                .setSliceField(1).setTargetTenant("acme0001").setTraceId(deleteTrace).build());
+        var get = Configpush.GetTenantSliceRecordRequest.newBuilder().setSliceField(1).setTargetTenant("acme0001").build();
+        assertEquals(created, writer.getTenantSliceRecord(null, get).getRevision());
+        var update = Configpush.UpdateTenantSliceRecordRequest.newBuilder()
+                .setItem(item).setTargetTenant("acme0001").setTraceId(updateTrace);
+        var delete = Configpush.DeleteTenantSliceRecordRequest.newBuilder()
+                .setSliceField(1).setTargetTenant("acme0001").setTraceId(deleteTrace);
+        assertEquals(ProtoException.ABORTED, code(() -> writer.updateTenantSliceRecord(null,
+                update.setExpectedRevision(created + 1).build())));
+        assertEquals(ProtoException.ABORTED, code(() -> writer.deleteTenantSliceRecord(null,
+                delete.setExpectedRevision(created + 1).build())));
+        long updated = writer.updateTenantSliceRecord(null, update.setExpectedRevision(created).build()).getRevision();
+        assertEquals(ProtoException.ABORTED, code(() -> writer.deleteTenantSliceRecord(null,
+                delete.setExpectedRevision(created).build())));
+        writer.deleteTenantSliceRecord(null, delete.setExpectedRevision(updated).build());
         assertEquals(List.of(createTrace, updateTrace, deleteTrace), redo.appendTraces());
     }
 

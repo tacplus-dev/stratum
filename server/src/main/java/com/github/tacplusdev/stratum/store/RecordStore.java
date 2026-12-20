@@ -82,8 +82,9 @@ import com.github.tacplusdev.stratum.model.types.vservices.query.Query;
  * <ol>
  *   <li>Take the entries' locks, in canonical order ({@link EntryLocks}).</li>
  *   <li>Check every op's condition against the stored entries: InsertIfAbsent
- *       on a present entry is ALREADY_EXISTS, ReplaceIfUnchanged on a changed one
- *       ABORTED, ReplaceIfUnchanged or Delete on an absent one NOT_FOUND. One
+ *       on a present entry is ALREADY_EXISTS, ReplaceIfUnchanged or a conditional
+ *       Delete on a changed one ABORTED, ReplaceIfUnchanged or Delete on an absent
+ *       one NOT_FOUND. One
  *       failure refuses the whole operation and nothing is written.</li>
  *   <li>Assign the revisions and the next seq, and append the operation to the
  *       journal at the level it is owed: the highest of its types' levels and what
@@ -1018,13 +1019,6 @@ public final class RecordStore {
             entries.add(op.entry);
             owed = higher(higher(owed, op.durability), op.type.durability());
         }
-        // No log Stratum writes has a second site: REMOTE is refused before it
-        // takes a seq or a revision, and the store stays in sync.
-        if (owed == Durability.DURABILITY_REMOTE) {
-            throw new ProtoException(ProtoException.FAILED_PRECONDITION,
-                    "REMOTE durability is not supported: the local journal has no second site");
-        }
-
         catchUp(traceId);
         gate.readLock().lock();
         try {
@@ -1706,10 +1700,11 @@ public final class RecordStore {
 
     /**
      * ReplaceIfUnchanged's comparison, made against the stored revision as well
-     * as the row; called with the entry locked.
+     * as the row, and a conditional Delete's against the revision; called with
+     * the entry locked.
      */
     private static void checkUnchanged(WriteOp op, Stored stored, int i, int n) throws ProtoException {
-        if (op.kind != WriteOp.Kind.REPLACE_IF_UNCHANGED) {
+        if (op.kind != WriteOp.Kind.REPLACE_IF_UNCHANGED && op.kind != WriteOp.Kind.DELETE) {
             return;
         }
         String at = n == 1 ? "" : "op " + i + ": ";

@@ -55,13 +55,11 @@ class LocalRedoLogTest {
     }
 
     @Test
-    void refusesRemoteAndMemoryAppends() throws Exception {
+    void refusesMemoryAppends() throws Exception {
         try (LocalRedoLog log = new LocalRedoLog(volume)) {
-            for (Durability level : List.of(Durability.DURABILITY_MEMORY, Durability.DURABILITY_REMOTE)) {
-                assertEquals(List.of(), sequences(log));
-                RedoAppend request = op(1).toBuilder().setDurability(level).build();
-                assertThrows(CompletionException.class, () -> log.append(request).join());
-            }
+            assertEquals(List.of(), sequences(log));
+            RedoAppend request = op(1).toBuilder().setDurability(Durability.DURABILITY_MEMORY).build();
+            assertThrows(CompletionException.class, () -> log.append(request).join());
             assertEquals(List.of(), sequences(log));
         }
     }

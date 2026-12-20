@@ -62,12 +62,13 @@ Declared per record type in the proto, as `(spec.record).durability`. Unset is L
 |---|---|---|
 | `DURABILITY_MEMORY` | applied in memory; **not journalled** | what Hazelcast's backups survive (one member's loss with one backup); lost at a full stop and with partitions lost to two members crashing at once |
 | `DURABILITY_LOCAL` (default) | its line is forced on W members' volumes | any member's crash or restart, a rolling restart, a full stop, and the loss of up to W − 1 claims |
-| `DURABILITY_REMOTE` | **refused** (`FAILED_PRECONDITION`) | not supported: the journal has no second site |
 
 - A write may ask for a higher level than its type declares, never a lower one. An `Apply` over several
   entries is owed the highest level of its types and of what it asked for; it is one journal line, kept all
   or nothing.
-- **REMOTE** is refused before the write takes a seq or a revision. The store stays in sync.
+- There is no REMOTE level: tacplus retired it in 3.0 (tacplus#1275), and the generated request validation
+  refuses an undefined level (`INVALID_ARGUMENT`) before the store sees the write. No level survives the
+  loss of a zone.
 - The answer carries the level the write was acked at (`RecordWriteResult.durability`).
 
 ## Reigns
@@ -169,11 +170,11 @@ Nothing can read or watch a write before W members have it on disk.
 | Answer | When |
 |---|---|
 | `ALREADY_EXISTS` | `InsertIfAbsent` on a present entry |
-| `ABORTED` | `ReplaceIfUnchanged` on an entry whose revision (or stored row) is not the expected one |
+| `ABORTED` | `ReplaceIfUnchanged` on an entry whose revision (or stored row) is not the expected one; a config-push `UpdateTenantSliceRecord` or `DeleteTenantSliceRecord` whose `expected_revision` is not the stored one |
 | `NOT_FOUND` | `ReplaceIfUnchanged` or `Delete` on an absent entry, or on one held to another namespace |
 | `PERMISSION_DENIED` | `Put` over an entry held to another namespace |
 | `INVALID_ARGUMENT` | an empty operation, one naming an entry twice, or one whose line would exceed `max_line_bytes` |
-| `FAILED_PRECONDITION` | a write owed REMOTE; a reign holds and fewer than W members are in sync (nothing written) |
+| `FAILED_PRECONDITION` | a reign holds and fewer than W members are in sync (nothing written) |
 | `UNAVAILABLE` | the append was not acked by W members (the sequencer among them) in time; no reign can hold W members (nothing written, no seq taken); a reign is pending or under way; the store has not replayed yet |
 
 **UNAVAILABLE after an append means the outcome is unknown.** The line may be on some members' disks. It is
@@ -488,7 +489,7 @@ with its namespace, and every member's claim (and the disk behind it) must be de
   `local_journal` before anything else, refuses a relative, empty or missing `disk_dir`, a volume already
   open and a volume of another tenant; `min_durable_copies` defaults to 2 and 0 fails validation.
 - `.../store/RecordStoreTest.java`: the write answers, Apply all or nothing, lock order, apply-after-ack,
-  REMOTE refused before it takes a seq, replay at start, forwarding, and Watch delivering only acked writes,
+  replay at start, forwarding, and Watch delivering only acked writes,
   against an in-memory log (`store/InMemoryRedoLog.java`); expiry and purge against a one-member replicated
   journal (purge at the deadline and not before, by the store's time and not the wall clock, across a
   restart, never of a row undeleted before its deadline, never over a write whose outcome is unknown, an

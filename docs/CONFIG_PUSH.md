@@ -34,11 +34,17 @@ A tenant admin or tenant-side test client writes the kernel's settings through t
 | RPC | Required grant | Effect |
 |---|---|---|
 | `CreateTenantSliceRecord` | `STRATUM_SLICE_WRITER_CREATE_TENANT_SLICE_RECORD` | Inserts the slice. Returns `ALREADY_EXISTS` if present. |
-| `UpdateTenantSliceRecord` | `STRATUM_SLICE_WRITER_UPDATE_TENANT_SLICE_RECORD` | Replaces the entire slice. Returns `NOT_FOUND` if absent. |
-| `DeleteTenantSliceRecord` | `STRATUM_SLICE_WRITER_DELETE_TENANT_SLICE_RECORD` | Removes the slice by `slice_field`. Returns `NOT_FOUND` if absent. |
+| `GetTenantSliceRecord` | `STRATUM_SLICE_WRITER_GET_TENANT_SLICE_RECORD` | Returns the slice by `slice_field` and its revision. Returns `NOT_FOUND` if absent. |
+| `UpdateTenantSliceRecord` | `STRATUM_SLICE_WRITER_UPDATE_TENANT_SLICE_RECORD` | Replaces the entire slice at `expected_revision`. Returns `NOT_FOUND` if absent, `ABORTED` if the stored revision differs. |
+| `DeleteTenantSliceRecord` | `STRATUM_SLICE_WRITER_DELETE_TENANT_SLICE_RECORD` | Removes the slice by `slice_field` at `expected_revision`. Returns `NOT_FOUND` if absent, `ABORTED` if the stored revision differs. |
 
-Each successful call returns the store-assigned positive revision and the acknowledged durability.
-`DURABILITY_LOCAL` is the default and the minimum. The S2S record plane retains reads and
+Update and Delete require `expected_revision`, the revision the caller last read (from
+`GetTenantSliceRecord` or a write's answer): one missing or not above 0 is `INVALID_ARGUMENT` before
+Stratum runs. A stale one is `ABORTED` and writes nothing; read again and retry. There is no field mask: the
+slice is opaque bytes, replaced whole (tacplus#1275).
+
+Each successful write returns the store-assigned positive revision and the acknowledged durability.
+`DURABILITY_LOCAL` is the default and the minimum; an undefined level is `INVALID_ARGUMENT`. The S2S record plane retains reads and
 `WatchTenantSliceRecordChanges`. Its `Apply` reserves the former slice mutation cases.
 
 Stratum never decodes `value`. The kernel does, and validates it: a value that does not decode as

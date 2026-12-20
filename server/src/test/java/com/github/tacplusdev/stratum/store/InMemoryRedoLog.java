@@ -21,8 +21,7 @@ import com.github.tacplusdev.stratum.model.types.sys.spec.Spec.Durability;
  * A tenant's log in memory, for the store's tests: an append's seq must be
  * exactly one past the log's last and MEMORY is refused, as in the journal, and
  * the log can carry a compacted snapshot (which the local journal does not yet
- * write). Its REMOTE refusal is never reached: the store refuses REMOTE before
- * it appends. A test can make it unreachable, and hold its acks: an append is
+ * write). A test can make it unreachable, and hold its acks: an append is
  * then in the log but its ack waits for {@link #releaseAcks}.
  */
 public final class InMemoryRedoLog implements RedoLog {
@@ -136,10 +135,6 @@ public final class InMemoryRedoLog implements RedoLog {
         }
         if (a.getDurability() == Durability.DURABILITY_MEMORY) {
             f.completeExceptionally(Status.INVALID_ARGUMENT.withDescription("MEMORY is never appended").asRuntimeException());
-            return f;
-        }
-        if (a.getDurability() == Durability.DURABILITY_REMOTE) {
-            f.completeExceptionally(Status.FAILED_PRECONDITION.withDescription("no second site yet").asRuntimeException());
             return f;
         }
         if (a.getSeq() != lastSeq() + 1) {
