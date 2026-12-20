@@ -406,32 +406,36 @@ public final class RecordStore {
 
     /**
      * Whether reads are served: after the first replay, and on the production
-     * journals only while no reign is pending or under way ({@link #reignComplete}).
+     * journals only while no reign is pending or under way ({@link #readReign}).
      * Otherwise reads of the resident maps go on while the store is out of sync;
      * the dormant disk tier also requires a completely rebuilt, synchronized index.
      */
     public boolean readable() {
-        return (localIndex == null || inSync) && hasReplayed() && reignComplete();
+        return readReign() != 0;
     }
 
     /**
-     * Whether this member knows of no reign pending or under way, so the maps hold every applied row. A reign
-     * rebuilds the maps from the best journal, and until its replay has completed they can be missing rows:
-     * after a loss of partitions (more members lost at once than a map has copies) the maps lose rows, while
-     * stratum.meta can keep the last applied revision and the replayed mark. A watch would then answer a
-     * snapshot missing rows at a positive revision, which tells a receiver to drop them (tacplus#1285), and a
-     * Get NOT_FOUND. Every member counts only while its journal holds the baseline of a reign the sequencer
-     * completed and the cluster's members are still that reign's ({@link ReplicatedJournal#reignMembersPresent}):
-     * one that restarted or joined does not until a reign re-bases it, none does once the member list changes,
-     * and none from a reign's promise until the store holds its baseline. The sequencer also counts only while
-     * in sync: once its reign's replay has completed, and until a failed write. Only the production journals
-     * rebuild the maps at a reign.
+     * The reign reads are served under, 0 while they are not ({@link #readable}); 1 over a log that does not
+     * rebuild the maps at a reign. On the production journals, the completed reign while this member knows of no
+     * reign pending or under way, so the maps hold every applied row. A reign rebuilds the maps from the best
+     * journal, and until its replay has completed they can be missing rows: after a loss of partitions (more
+     * members lost at once than a map has copies) the maps lose rows, while stratum.meta can keep the last
+     * applied revision and the replayed mark. A watch would then answer a snapshot missing rows at a positive
+     * revision, which tells a receiver to drop them (tacplus#1285), and a Get NOT_FOUND. Every member serves only
+     * while its journal holds the baseline of a reign the sequencer completed and the cluster's members are still
+     * that reign's ({@link ReplicatedJournal#readReign}): one that restarted or joined does not until a reign
+     * re-bases it, none does once the member list changes, and none from a reign's promise until the store holds
+     * its baseline. The sequencer also serves only while in sync: once its reign's replay has completed, and until
+     * a failed write. A read checks it again after it reads ({@link #requireStillReadable}).
      */
-    private boolean reignComplete() {
-        if (!(redo instanceof ReplicatedJournal journal)) {
-            return true;
+    private long readReign() {
+        if (!((localIndex == null || inSync) && hasReplayed())) {
+            return 0;
         }
-        return (!isSequencer() || inSync()) && journal.reignMembersPresent();
+        if (!(redo instanceof ReplicatedJournal journal)) {
+            return 1;
+        }
+        return !isSequencer() || inSync() ? journal.readReign() : 0;
     }
 
     /** Whether this member or a prior sequencer has finished the first replay. */
@@ -443,12 +447,26 @@ public final class RecordStore {
         return readable;
     }
 
-    /** UNAVAILABLE until {@link #readable}. */
-    public void requireReadable() throws ProtoException {
-        if (!readable()) {
+    /** UNAVAILABLE until {@link #readable}; answers the reign a read starts under, for {@link #requireStillReadable}. */
+    public long requireReadable() throws ProtoException {
+        long reign = readReign();
+        if (reign == 0) {
             throw new ProtoException(ProtoException.UNAVAILABLE,
                     "the record store has not replayed its tenant from the journal yet, or a reign that rebuilds it"
                             + " has not completed; retry");
+        }
+        return reign;
+    }
+
+    /**
+     * After a read: UNAVAILABLE unless reads are still served under {@code reign}, which {@link #requireReadable}
+     * answered before it. A loss of partitions during the read may have left rows out of it, and a reign that then
+     * rebuilt the maps and completed before the read ended reopens reads under another reign (stratum#110 review).
+     */
+    public void requireStillReadable(long reign) throws ProtoException {
+        if (readReign() != reign) {
+            throw new ProtoException(ProtoException.UNAVAILABLE,
+                    "the cluster's members changed, or a reign rebuilt the record store, during this read; retry");
         }
     }
 
@@ -477,7 +495,7 @@ public final class RecordStore {
         }
         gate.readLock().lock();
         try {
-            requireReadable();
+            long reign = requireReadable();
             if (fromRevision > 0 && fromRevision < recoveredThrough) {
                 throw new ProtoException(ProtoException.OUT_OF_RANGE,
                         "watch predates local replay; request a fresh snapshot from revision zero");
@@ -495,13 +513,14 @@ public final class RecordStore {
             // keep the rows it holds (tacplus#1277). Resident types only, as in scanSnapshot: the dormant disk
             // tier's index is this member's own. Like the feed's cursor, it relies on the maps holding every
             // applied row, which a loss of partitions breaks until the next reign's replay: requireReadable
-            // refuses until then (reignComplete).
+            // refuses until then (readReign).
             RecordType t = types.byName(type);
             boolean resident = t != null && (localIndex == null || t.durability() == Durability.DURABILITY_MEMORY);
             long applied = resident ? meta.getOrDefault(LAST_REVISION, 0L) : 0;
             long revision = Math.max(Math.max(recoveredThrough, applied), snapshot.getAsLong());
-            // A loss of partitions during the scan may have left rows out of it: refused, as one before it is.
-            requireReadable();
+            // A loss of partitions during the scan may have left rows out of it: refused, as one before it is,
+            // also once a reign has rebuilt the maps since.
+            requireStillReadable(reign);
             return revision;
         } finally {
             releaseShared();
@@ -551,7 +570,7 @@ public final class RecordStore {
             gate.readLock().lock();
         }
         try {
-            requireReadable();
+            long reign = requireReadable();
             if (localIndex != null && type.durability() != Durability.DURABILITY_MEMORY) {
                 try {
                     // One page is one pinned reader at one store time (D5): a row whose
@@ -594,22 +613,25 @@ public final class RecordStore {
                             }
                         }
                     }
+                    requireStillReadable(reign);
                     return n;
                 } catch (java.io.UncheckedIOException failure) {
                     inSync = false;
                     throw new ProtoException(ProtoException.UNAVAILABLE, "local index scan failed", failure);
                 }
             }
-            if (localJournal && type.hasDeletionGrace()) {
-                return scanHidingExpired(type, rowClass, admit, collect);
-            }
-            return map(type).values().stream().filter(message -> {
-                if (!admit.test(message)) {
-                    return false;
-                }
-                collect.accept(rowClass.cast(message));
-                return true;
-            }).count();
+            long n = localJournal && type.hasDeletionGrace()
+                    ? scanHidingExpired(type, rowClass, admit, collect)
+                    : map(type).values().stream().filter(message -> {
+                        if (!admit.test(message)) {
+                            return false;
+                        }
+                        collect.accept(rowClass.cast(message));
+                        return true;
+                    }).count();
+            // A loss of partitions during the scan may have left rows out of it (stratum#110 review).
+            requireStillReadable(reign);
+            return n;
         } catch (ProtoException failure) {
             throw failure;
         } catch (RuntimeException failure) {
@@ -1837,7 +1859,7 @@ public final class RecordStore {
 
     Stored getHere(String type, RedoKey key, String namespace, String traceId) throws ProtoException {
         onSequencerWork.accept(traceId);
-        requireReadable();
+        long reign = requireReadable();
         RecordType t = types.byName(type);
         if (t == null) {
             throw new ProtoException(ProtoException.INVALID_ARGUMENT, "unknown record type " + type);
@@ -1850,6 +1872,8 @@ public final class RecordStore {
         }
         try (EntryLocks.Hold held = locks.lockEntries(List.of(id))) {
             Stored current = readRow(t, id, true);
+            // A loss of partitions after the check above may have taken the row: not NOT_FOUND (stratum#110 review).
+            requireStillReadable(reign);
             Message row = current == null ? null : current.row;
             if (row == null || (namespace != null && !namespace.isEmpty() && !namespace.equals(t.namespaceOf(row)))) {
                 throw new ProtoException(ProtoException.NOT_FOUND, id + " not found");

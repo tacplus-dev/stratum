@@ -100,6 +100,9 @@ class ReplicatedJournalTest {
         /** Run once on this member's journal thread as the next baseline's tail is started (an install). */
         final java.util.concurrent.atomic.AtomicReference<Runnable> onInstall =
                 new java.util.concurrent.atomic.AtomicReference<>();
+        /** Run once, on the thread that takes it, as this member's store takes its next entry lock. */
+        final java.util.concurrent.atomic.AtomicReference<Runnable> onLock =
+                new java.util.concurrent.atomic.AtomicReference<>();
         final RecordTypes types;
         final AtomicLong now;
         /** Whether the store's monotonic clock follows {@link #now} (the D5 tests drive the store's time). */
@@ -170,10 +173,16 @@ class ReplicatedJournalTest {
         cfg.getUserContext().put(ReplicatedJournal.USER_CONTEXT_KEY, n.journal);
         n.hz = Hazelcast.newHazelcastInstance(cfg);
         n.log = new ReplicatedJournal(n.hz, n.journal, N, W, Duration.ofSeconds(5));
+        EntryLocks locks = new EntryLocks(entry -> {
+            Runnable locked = n.onLock.getAndSet(null);
+            if (locked != null) {
+                locked.run();
+            }
+        });
         n.store = monoIsNow
-                ? new RecordStore(n.hz, types, n.log, Duration.ofSeconds(5), new EntryLocks(), t -> { }, now::get,
+                ? new RecordStore(n.hz, types, n.log, Duration.ofSeconds(5), locks, t -> { }, now::get,
                         now::get, RecordStore.DEFAULT_CLOCK_MAX_FORWARD, RecordStore.DEFAULT_CLOCK_CATCH_UP_PERCENT)
-                : new RecordStore(n.hz, types, n.log, Duration.ofSeconds(5), new EntryLocks(), t -> { }, now::get);
+                : new RecordStore(n.hz, types, n.log, Duration.ofSeconds(5), locks, t -> { }, now::get);
         live.add(n);
         return n;
     }
@@ -834,7 +843,9 @@ class ReplicatedJournalTest {
 
     /**
      * A member that installed a reign's baseline but missed the call saying the reign is complete is told
-     * again, under a backoff; no new reign follows and the store stays in sync meanwhile.
+     * again, under a backoff, until it is told, however many calls fail first (its reads wait for it,
+     * stratum#110 review); no new reign follows and the store stays in sync meanwhile. The calls fail for 20 s,
+     * past the fifth call (15 s after the first), where telling once stopped.
      */
     @Test
     @Timeout(180)
@@ -851,11 +862,13 @@ class ReplicatedJournalTest {
         long e = seq.journal.status().epoch();
         assertTrue(e > before, "a new reign");
         assertFalse(late.log.ready(), "not told the reign is complete");
-        Thread.sleep(3_000);
+        Thread.sleep(20_000);
         assertTrue(seq.store.inSync(), "a missed reign-complete call starts no reign");
         assertFalse(late.log.ready());
+        assertFalse(late.store.readable(), "a member not told the reign is complete serves no read");
         late.hz.getUserContext().put(ReplicatedJournal.USER_CONTEXT_KEY, late.journal);
         waitFor(late.log::ready);
+        assertTrue(late.store.readable(), "told the reign is complete, it serves reads");
         assertEquals(e, seq.journal.status().epoch(), "told again, in the same reign");
         assertEquals(e, late.journal.status().epoch());
         assertTrue(seq.store.inSync());
@@ -1261,6 +1274,153 @@ class ReplicatedJournalTest {
         restart(crashed);
         settle();
         assertEveryRowServed(acked, missing);
+    }
+
+    /**
+     * A read that a whole reign spans is refused, though reads are open again when it ends (stratum#110 review,
+     * items 1 and 3). With no backup one crash loses the crashed member's partitions, so the maps hold fewer
+     * rows until the reign of the two members left rebuilds them and reopens reads, all before the read ends.
+     * Inside a watch's snapshot supplier the maps are seen short mid-read; inside a scan that is not a watch's
+     * the reign runs while the scan hands on rows it read before the crash (IMap.values() reads them at once).
+     * Each is refused: the reign it started under is no longer the one reads are served under.
+     */
+    @Test
+    @Timeout(300)
+    void aReadThatAWholeReignSpansIsRefused() throws Exception {
+        backups = 0;
+        List<Node> nodes = startAll();
+        Node seq = settle();
+        Map<String, Long> acked = new LinkedHashMap<>();
+        for (int i = 0; i < 40; i++) {
+            acked.put("r" + i, write(seq.store, put(cert("r" + i, i + 1))));
+        }
+        waitFor(() -> balanced(seq));
+        Node peer = nodes.stream().filter(n -> n != seq).findFirst().orElseThrow();
+        Node crashed = nodes.stream().filter(n -> n != seq && n != peer).findFirst().orElseThrow();
+        int[] held = new int[1];
+        ProtoException watch = assertThrows(ProtoException.class, () -> peer.store.watchRevision(TYPE, 0, () -> {
+            held[0] = crashAndReign(crashed, peer, acked.size());
+            return 0;
+        }));
+        assertTrue(held[0] < acked.size(), "the maps held " + held[0] + " of " + acked.size() + " rows mid-scan");
+        assertEquals(ProtoException.UNAVAILABLE, watch.getCode(), "a watch whose scan a reign spans");
+
+        Node back = restart(crashed);
+        settle();
+        waitFor(() -> balanced(seq));
+        AtomicBoolean first = new AtomicBoolean(true);
+        ProtoException scan = assertThrows(ProtoException.class, () -> peer.store.scan(TYPE, LetsEncryptCert.class,
+                row -> true, row -> {
+                    if (first.getAndSet(false)) {
+                        crashAndReign(back, peer, acked.size());
+                    }
+                }));
+        assertEquals(ProtoException.UNAVAILABLE, scan.getCode(), "a scan a reign spans: " + scan.getMessage());
+        assertEveryRowServed(acked, List.of());
+    }
+
+    /**
+     * Crashes {@code crashed} and waits until {@code reader}'s maps have lost its partitions, then for a reign of
+     * the members left to complete and reopen reads on {@code reader}; answers how many of {@code rows} rows the
+     * maps held in between.
+     */
+    private int crashAndReign(Node crashed, Node reader, int rows) {
+        try {
+            kill(crashed);
+            waitFor(() -> reader.hz.getCluster().getMembers().size() == live.size()
+                    && reader.hz.getMap(TYPE).size() < rows);
+            int held = reader.hz.getMap(TYPE).size();
+            settle();
+            waitFor(reader.store::readable);
+            return held;
+        } catch (InterruptedException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /**
+     * A Get whose row a loss of partitions takes after the Get's check is refused, not answered NOT_FOUND
+     * (stratum#110 review, item 3). With no backup, the crash lands as the sequencer's Get holds the row's lock,
+     * between its check and its read.
+     */
+    @Test
+    @Timeout(300)
+    void aGetWhoseRowIsLostAfterItsCheckIsRefused() throws Exception {
+        backups = 0;
+        List<Node> nodes = startAll();
+        Node seq = settle();
+        Map<String, Long> acked = new LinkedHashMap<>();
+        for (int i = 0; i < 40; i++) {
+            acked.put("r" + i, write(seq.store, put(cert("r" + i, i + 1))));
+        }
+        waitFor(() -> balanced(seq));
+        Node crashed = nodes.stream().filter(n -> n != seq).findFirst().orElseThrow();
+        java.util.UUID owner = crashed.hz.getCluster().getLocalMember().getUuid();
+        String gone = acked.keySet().stream()
+                .filter(k -> seq.hz.getPartitionService().getPartition(k).getOwner().getUuid().equals(owner))
+                .findFirst().orElseThrow();
+        String ns = cert("a", 1).getNamespace();
+        Thread[] crashedOn = new Thread[1];
+        seq.onLock.set(() -> {
+            crashedOn[0] = Thread.currentThread();
+            kill(crashed);
+            try {
+                waitFor(() -> seq.hz.getCluster().getMembers().size() == 2 && seq.hz.getMap(TYPE).get(gone) == null);
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        assertEquals("UNAVAILABLE", answer(() -> "row " + gone + " at revision "
+                + seq.store.get(TYPE, StratumRecordTypes.letsEncryptCertKey(gone), ns, "").revision));
+        assertEquals(Thread.currentThread(), crashedOn[0], "the crash landed in the Get, on its thread");
+
+        restart(crashed);
+        settle();
+        assertEveryRowServed(acked, List.of(gone));
+    }
+
+    /**
+     * A sequencer whose cluster's members are not those of the reign it completed refuses a write and calls for
+     * a reign, as its reads are refused, whatever its membership listener has run (stratum#110 review, item 3):
+     * otherwise an InsertIfAbsent that reads a row a loss of partitions took would be acked and journalled, and
+     * would replace the acked row at the next reign. Hazelcast changes the member list before it runs the
+     * listeners, and one JVM cannot hold that window open, so the reign this test completes on the sequencer's
+     * journal names another member set.
+     */
+    @Test
+    @Timeout(180)
+    void aSequencerWhoseMembersAreNotItsReignsRefusesWritesAndReigns() throws Exception {
+        startAll();
+        Node seq = settle();
+        long a = write(seq.store, put(cert("a", 1)));
+        long e = seq.journal.status().epoch();
+        seq.journal.reigned(e, java.util.Set.of(java.util.UUID.randomUUID().toString()));
+        assertFalse(seq.log.wantsReplay(), "no membership listener has run");
+        assertEquals("UNAVAILABLE", answer(() -> "inserted at revision " + write(seq.store, insert(cert("c", 3)))));
+        assertTrue(seq.log.wantsReplay(), "a reign follows");
+        long b = retrying(seq.store, put(cert("b", 2)));
+        assertTrue(seq.journal.status().epoch() > e, "the write after it reigned");
+        assertEverywhere(Map.of("a", a, "b", b));
+    }
+
+    /**
+     * A reign-complete call that names no members is refused and leaves the member's journal as it was
+     * (stratum#110 review, item 2): the member does not stand in its own view of the cluster for the reign's.
+     */
+    @Test
+    @Timeout(180)
+    void aReignCompleteCallNamingNoMembersIsRefused() throws Exception {
+        startAll();
+        Node seq = settle();
+        Node peer = live.stream().filter(n -> n != seq).findFirst().orElseThrow();
+        MemberJournal.Reign before = peer.journal.completed();
+        assertTrue(before.epoch() > 0 && peer.store.readable(), "the peer serves under a completed reign");
+        ReplicatedJournal.JournalCall call = ReplicatedJournal.JournalCall.reigned(peer.journal.status().epoch(),
+                java.util.Set.of());
+        call.setHazelcastInstance(peer.hz);
+        assertNotNull(call.call().error, "a reign-complete call naming no members");
+        assertEquals(before, peer.journal.completed());
+        assertTrue(peer.log.ready() && peer.store.readable(), "the refused call leaves the peer as it was");
     }
 
     /**

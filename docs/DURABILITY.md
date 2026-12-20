@@ -116,9 +116,9 @@ reports NOT_SERVING.
 - **SERVING** while its journal holds the baseline of the reign the sequencer last completed and every line
   since (`ReplicatedJournal.ready`, `MemberJournal.ready`): once W members hold a reign's baseline and the
   store has it, the sequencer tells each member that installed it that the reign is complete. When that
-  call to one fails, the sequencer calls it again in the background, 1, 2, 4 and 8 s later (five calls in
-  all), while the reign lasts and the member stays in sync. No reign follows and writes go on. A member
-  still not told after that reports NOT_SERVING until a later reign reaches it.
+  call to one fails, the sequencer calls it again in the background, 1, 2, 4, 8 and 16 s later and then
+  every 30 s, until the member is told, while the reign lasts and the member stays in sync (its reads wait
+  for it, below). No reign follows and writes go on. Until it is told the member reports NOT_SERVING.
 - **NOT_SERVING** before its first such reign (a restarted member holds an older reign's journal until a
   reign re-bases it), after a line its journal fails or refuses, after it promises a newer reign, and while it
   installs another baseline. The sequencer is also NOT_SERVING while a reign is pending (a member joined or
@@ -470,42 +470,52 @@ with its namespace, and every member's claim (and the disk behind it) must be de
   best journal from one, must finish within it, or the reign fails and retries. A separate, size-aware reign
   timeout is future work.
 - **A sequencer whose own disk fails cannot write**, even with two healthy members: it does not step down.
-  Replace its pod (or its claim).
+  Nor can any member serve a Get, since every Get runs on the sequencer, which serves reads only while in
+  sync: Gets answer UNAVAILABLE tenant-wide. Watches and scans on the other members are served between the
+  reigns that keep trying to re-base its journal. Replace its pod (or its claim).
 - **Reads wait for the reign** (stratum#110 review). When more members are lost at once than a map has
   copies (two with one backup, one with `STRATUM_BACKUP_COUNT=0`), the maps lose the partitions only they
   held, while `stratum.meta` can keep the last applied revision and the replayed mark: a watch would answer a
   snapshot missing rows at a positive revision, which tells a tacplus#1285 receiver to drop them, and a Get
   NOT_FOUND. So every read (scans, watches, Gets) is refused UNAVAILABLE, which the generated watcher
-  retries, unless the member knows of no reign pending or under way (`RecordStore.reignComplete`):
+  retries, unless the member knows of no reign pending or under way (`RecordStore.readReign`):
   - its journal holds the baseline of a reign the sequencer completed, and the cluster's members are still
-    exactly those that reign started with (`ReplicatedJournal.reignMembersPresent`; the sequencer sends them
-    with each reign-complete call). This turns false the moment the member list changes, before the next
-    reign's promise reaches the member and whatever the membership listeners have run, for a member that
-    restarted or joined until a reign re-bases it, and from a reign's promise until the store holds its
-    baseline. It takes no lock, so a read never waits for an append's force;
-  - on the sequencer, also in sync: once its reign's replay has completed, and until a failed write.
+    exactly those that reign started with (`ReplicatedJournal.readReign`; the sequencer sends them with each
+    reign-complete call, and a call that names none is refused). This turns false the moment the member
+    list changes, before the next reign's promise reaches the member and whatever the membership listeners
+    have run, for a member that restarted or joined until a reign re-bases it, and from a reign's promise
+    until the store holds its baseline. It takes no lock, so a read never waits for an append's force;
+  - on the sequencer, also in sync: once its reign's replay has completed, and until a failed write (the
+    keeper's next replay, within a second, restores it).
 
-  A watch's snapshot is checked again after its scan, so a loss during the scan refuses it too.
-  `ReplicatedJournalTest` holds the window open both ways, with no keeper to start a reign:
-  `noMemberServesAReadWhileTheMapsAwaitTheReignThatRebuildsThem` (two crashed, one back on an empty claim, so
-  no read quorum) and `withNoBackupTheMembersThatOutliveACrashServeNoReadBeforeTheNextReign` (one crashed
-  with no backup: the other two refuse though the peer's journal is still ready). Each then serves every
-  row once the reign completes.
+  Every read takes that reign's epoch before it reads and checks after it reads that reads are still served
+  under the same epoch (`RecordStore.requireStillReadable`): a watch's snapshot after its scan, a scan that
+  is not a watch's after its last row, a Get after it reads the row. So a loss of partitions during the read
+  refuses it, and so does a reign that rebuilt the maps and completed before the read ended (it reopens
+  reads under a later epoch: a reign that rebuilds the maps always completes under a higher one). Writes follow
+  the same rule: a sequencer whose cluster's members are not its completed reign's refuses a write
+  (UNAVAILABLE) and calls for a reign, before its membership listener has run, so an InsertIfAbsent cannot
+  be acked over a row a loss took. `ReplicatedJournalTest` holds the window open both ways, with no keeper to
+  start a reign: `noMemberServesAReadWhileTheMapsAwaitTheReignThatRebuildsThem` (two crashed, one back on an
+  empty claim, so no read quorum) and `withNoBackupTheMembersThatOutliveACrashServeNoReadBeforeTheNextReign`
+  (one crashed with no backup: the other two refuse though the peer's journal is still ready). Each then
+  serves every row once the reign completes. `aReadThatAWholeReignSpansIsRefused` runs a whole reign inside a
+  watch's scan and inside a scan, `aGetWhoseRowIsLostAfterItsCheckIsRefused` crashes a member between a
+  Get's check and its read, and `aSequencerWhoseMembersAreNotItsReignsRefusesWritesAndReigns` pins the write
+  rule (one JVM cannot hold the listener's lag open, so it records another member set).
 
   The cost: every membership change, a rolling restart's included, makes every member refuse reads until
   the reign completes, as readiness already reports NOT_SERVING from the reign's promise, and the generated
   watcher's backoff (up to 30 s) can delay a feed's next snapshot after a long refusal. A peer whose
-  reign-complete call is never delivered (five tries) refuses until a later reign, as it reports NOT_SERVING;
-  one whose append fails refuses until the reign its status probe starts re-bases it.
+  reign-complete call fails refuses until the sequencer's next call reaches it (it calls again until it does,
+  every 30 s at most), as it reports NOT_SERVING; one whose append fails refuses until the reign its status
+  probe starts re-bases it.
 
   Still open, by code reading: the fence rests on Hazelcast changing a member's member list no later than
-  the partition table that empties a lost partition; a Get or a scan that is not a watch's is not checked
-  again after it reads, so one a loss lands in can answer NOT_FOUND or miss rows; the fence is complete only
-  once every member runs this build (a sequencer of an earlier build sends no members with the
-  reign-complete call, and the member then records its own view at that call, not the reign's); and a
-  member told a reign is complete serves before
-  the sequencer removes rows the baseline lacks (changed above the old last revision; the reign's reset then
-  ends every watch). Where one of these lets an incomplete snapshot through at a positive revision, the
+  the partition table that empties a lost partition; and a member told a reign is complete serves before the
+  sequencer's store removes rows the baseline lacks (every baseline row is in the maps by then, but rows
+  changed above the old last revision that the journal does not hold are removed after; the reign's reset
+  then ends every watch). Where one of these lets an incomplete snapshot through at a positive revision, the
   relist after the reign can come at that same revision, so a receiver that took it keeps it until the next
   write.
 - **No group commit**, and the sequencer forces its own line on the write path.
