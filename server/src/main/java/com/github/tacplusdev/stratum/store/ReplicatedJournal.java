@@ -37,7 +37,6 @@ import com.github.tacplusdev.stratum.model.types.sys.errors.ProtoException;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoAppend;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoChange;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoReplayEntry;
-import com.github.tacplusdev.stratum.model.types.sys.spec.Spec.Durability;
 
 /**
  * The tenant's log across its members (stratum#87, docs/DURABILITY.md): every
@@ -225,10 +224,6 @@ public final class ReplicatedJournal implements RedoLog {
 
     @Override
     public synchronized CompletableFuture<Void> append(RedoAppend op) {
-        if (op.getDurability() == Durability.DURABILITY_REMOTE) {
-            return CompletableFuture.failedFuture(
-                    Status.FAILED_PRECONDITION.withDescription("the journal has no second site").asRuntimeException());
-        }
         if (mustReign || !localInSync) {
             // The sequencer writes its own journal first: a sequencer whose journal is not in sync starts a reign.
             return CompletableFuture.failedFuture(

@@ -90,7 +90,7 @@ public final class RecordDiscovery {
         public final boolean isPrivate;
         /**
          * (spec.record).durability — the level a write of this type is acked at:
-         * "DURABILITY_MEMORY", "DURABILITY_LOCAL" or "DURABILITY_REMOTE". Always a
+         * "DURABILITY_MEMORY" or "DURABILITY_LOCAL". Always a
          * value: {@value RecordDiscovery#DEFAULT_DURABILITY} when the record
          * declares none, tacplus's default.
          */
@@ -216,7 +216,7 @@ public final class RecordDiscovery {
     // The mutability clause, e.g.  mutability: MUTABILITY_APPEND_ONLY
     private static final Pattern MUTABILITY = Pattern.compile(
             "(?<!\\w)mutability:\\s*(MUTABILITY_\\w+)");
-    // The durability clause, e.g.  durability: DURABILITY_REMOTE
+    // The durability clause, e.g.  durability: DURABILITY_MEMORY
     private static final Pattern DURABILITY = Pattern.compile(
             "(?<!\\w)durability:\\s*(DURABILITY_\\w+)");
     // The purge clock inside the residency clause, e.g.

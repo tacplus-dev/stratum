@@ -20,7 +20,7 @@ Decision: tacplus-dev/roadmap `decisions/stratum-per-tenant-2026-10-25.md`. Issu
 - **Durability is the members' journals** (stratum#87): a tenant runs three members, all serving writes
   through the sequencer, and every member journals every write on its own persistent volume through
   tacplus's generated diskstore. A write owed LOCAL is applied only after W members (`min_durable_copies`,
-  default 2) have forced its line; MEMORY is not journalled; REMOTE is refused. A new reign of the journal,
+  default 2) have forced its line; MEMORY is not journalled; there is no REMOTE level (retired in tacplus 3.0, tacplus#1275). A new reign of the journal,
   at every start and membership change, rebuilds memory from the best journal. There is no redo service. The Lucene disk tier
   (cold rows, eviction) is the next generation and is dormant. See [docs/DURABILITY.md](docs/DURABILITY.md).
 - **Language:** Java. `tacplus.yaml` sets `records: all`: the generated surface covers every
@@ -99,7 +99,8 @@ config. Config fields 2 and 4-8 are reserved in `stratum.proto`.
 - **2026-10-27 (`decisions/tenant-deletion-2026-10-27.md`):** deleting a tenant deletes its Stratum with
   its namespace and its redo log at both sites.
 - **2026-10-28 (Jody, redo#1):** the second site is redo to redo (`redo.RedoSite`). Stratum builds
-  against LOCAL now; REMOTE is refused until that link is deployed.
+  against LOCAL now; REMOTE is refused until that link is deployed. (Superseded: Jody, 2026-12-18, there is
+  no redo service, and tacplus 3.0 retired REMOTE, tacplus#1275.)
 - **2026-11-07 (Jody, `decisions/s2s-never-crosses-tenants-2026-10-31.md`, addendum; tacplus#258):** the
   redo service is a `/system` service, no longer in the `restore` tenant: Stratum calls it tenant to
   `/system`, and the redo contract's rpcs are routed by no field (tacplus 2.6.16, #53).

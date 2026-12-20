@@ -27,7 +27,10 @@ public final class WriteOp {
     final Message item;
     /** The namespace the op is held to: the row's, or a delete's request field. */
     final String namespace;
-    /** REPLACE_IF_UNCHANGED's expected revision; null when it expects a value. */
+    /**
+     * REPLACE_IF_UNCHANGED's expected revision, null when it expects a value; a DELETE's when it
+     * is conditional ({@link #deleteIfRevision}, or a purge), null otherwise.
+     */
     final Long expectedRevision;
     /** REPLACE_IF_UNCHANGED's expected stored row; null when it expects a revision. */
     final Message expectedItem;
@@ -85,6 +88,12 @@ public final class WriteOp {
 
     public static WriteOp delete(RecordType type, RedoKey key, String namespace, Durability durability) {
         return new WriteOp(Kind.DELETE, type, key, null, namespace, null, null, durability);
+    }
+
+    /** A DELETE applied only if the entry is still at {@code expectedRevision}; ABORTED otherwise. */
+    public static WriteOp deleteIfRevision(RecordType type, RedoKey key, String namespace, long expectedRevision,
+                                           Durability durability) {
+        return new WriteOp(Kind.DELETE, type, key, null, namespace, expectedRevision, null, durability);
     }
 
     /**

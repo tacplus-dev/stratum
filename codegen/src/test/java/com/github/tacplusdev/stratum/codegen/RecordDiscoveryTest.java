@@ -89,7 +89,7 @@ class RecordDiscoveryTest {
                 option java_outer_classname = "People";
 
                 message Xid {
-                  option (spec.record) = {key: "xid", durability: DURABILITY_REMOTE};
+                  option (spec.record) = {key: "xid", durability: DURABILITY_LOCAL};
                   string xid = 1;
                   string namespace = 2 [(spec.store_namespace) = true];
                 }
@@ -106,7 +106,7 @@ class RecordDiscoveryTest {
                 """);
         List<RecordDiscovery.RecordDecl> records = RecordDiscovery.discover(dir);
         assertEquals(List.of("people.Xid", "people.Counter"), records.stream().map(r -> r.fullName()).toList());
-        assertEquals("DURABILITY_REMOTE", records.get(0).durability);
+        assertEquals("DURABILITY_LOCAL", records.get(0).durability);
         assertEquals("string", records.get(0).keyProtoType);
         assertEquals("namespace", records.get(0).storeNamespaceField);
         assertEquals("DURABILITY_MEMORY", records.get(1).durability);

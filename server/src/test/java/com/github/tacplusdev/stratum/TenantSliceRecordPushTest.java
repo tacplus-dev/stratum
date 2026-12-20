@@ -96,6 +96,7 @@ class TenantSliceRecordPushTest {
     private static final String CREATE = "STRATUM_SLICE_WRITER_CREATE_TENANT_SLICE_RECORD";
     private static final String UPDATE = "STRATUM_SLICE_WRITER_UPDATE_TENANT_SLICE_RECORD";
     private static final String DELETE = "STRATUM_SLICE_WRITER_DELETE_TENANT_SLICE_RECORD";
+    private static final String GET = "STRATUM_SLICE_WRITER_GET_TENANT_SLICE_RECORD";
     private static final int KERNEL_FIELD = 1;
 
     /** kernel's ConfigPush, faked: records each frame and acks each slice ACCEPTED. */
@@ -229,7 +230,7 @@ class TenantSliceRecordPushTest {
         channel = NettyChannelBuilder.forTarget("localhost:" + server.getPort())
                 .negotiationType(NegotiationType.PLAINTEXT).build();
         closers.add(() -> channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS));
-        writer = client(TENANT, "", CREATE, UPDATE, DELETE);
+        writer = client(TENANT, "", CREATE, UPDATE, DELETE, GET);
     }
 
     private SliceWriterBlockingStub client(String namespace, String actor, String... grants) {
@@ -258,9 +259,9 @@ class TenantSliceRecordPushTest {
         return ack.getRevision();
     }
 
-    private long update(ByteString value) {
+    private long update(ByteString value, long expectedRevision) {
         var ack = writer.updateTenantSliceRecord(Configpush.UpdateTenantSliceRecordRequest.newBuilder()
-                .setItem(item(value)).setTargetTenant(TID).build());
+                .setItem(item(value)).setExpectedRevision(expectedRevision).setTargetTenant(TID).build());
         assertEquals(Durability.DURABILITY_LOCAL, ack.getDurability());
         return ack.getRevision();
     }
@@ -331,7 +332,7 @@ class TenantSliceRecordPushTest {
         start(m, publisher());
         assertEquals(first, only(kernel.next()).getVersion());
 
-        long second = update(ByteString.copyFromUtf8("v2"));
+        long second = update(ByteString.copyFromUtf8("v2"), first);
         assertTrue(second > first);
         assertEquals(item(ByteString.copyFromUtf8("v2")), m.get().getItem());
         ConfigPushFrame update = kernel.next();
@@ -341,7 +342,7 @@ class TenantSliceRecordPushTest {
         assertEquals(ByteString.copyFromUtf8("v2"), update.getVersion().getSlice().getValue());
 
         var deleted = writer.deleteTenantSliceRecord(Configpush.DeleteTenantSliceRecordRequest.newBuilder()
-                .setSliceField(KERNEL_FIELD).setTargetTenant(TID).build());
+                .setSliceField(KERNEL_FIELD).setExpectedRevision(second).setTargetTenant(TID).build());
         long gone = deleted.getRevision();
         assertTrue(gone > second);
         assertEquals(Durability.DURABILITY_LOCAL, deleted.getDurability());
@@ -356,16 +357,63 @@ class TenantSliceRecordPushTest {
         Member m = member(new InMemoryRedoLog());
         ByteString v1 = ByteString.copyFromUtf8("v1");
         ByteString v2 = ByteString.copyFromUtf8("v2");
-        refuses(Status.Code.NOT_FOUND, () -> update(v2));
+        refuses(Status.Code.NOT_FOUND, () -> update(v2, 1));
         long revision = create(v1);
         refuses(Status.Code.ALREADY_EXISTS, () -> create(v2));
-        // This redo refuses REMOTE until it has a second site.
-        refuses(Status.Code.FAILED_PRECONDITION, () -> writer.updateTenantSliceRecord(
-                Configpush.UpdateTenantSliceRecordRequest.newBuilder().setTargetTenant(TID)
-                        .setItem(item(v2)).setDurability(Durability.DURABILITY_REMOTE).build()));
+        var update = Configpush.UpdateTenantSliceRecordRequest.newBuilder().setTargetTenant(TID)
+                .setItem(item(v2)).setExpectedRevision(revision).build();
+        var delete = Configpush.DeleteTenantSliceRecordRequest.newBuilder().setTargetTenant(TID)
+                .setSliceField(KERNEL_FIELD).setExpectedRevision(revision).build();
+        // 3 was the retired REMOTE level (tacplus#1275): an undefined level is refused before the handler.
+        refuses(Status.Code.INVALID_ARGUMENT, () -> writer.updateTenantSliceRecord(
+                update.toBuilder().setDurabilityValue(3).build()));
+        refuses(Status.Code.INVALID_ARGUMENT, () -> writer.updateTenantSliceRecord(
+                update.toBuilder().clearExpectedRevision().build()));
+        refuses(Status.Code.INVALID_ARGUMENT, () -> writer.deleteTenantSliceRecord(
+                delete.toBuilder().clearExpectedRevision().build()));
+        refuses(Status.Code.ABORTED, () -> writer.updateTenantSliceRecord(
+                update.toBuilder().setExpectedRevision(revision + 1).build()));
+        refuses(Status.Code.ABORTED, () -> writer.deleteTenantSliceRecord(
+                delete.toBuilder().setExpectedRevision(revision + 1).build()));
         var stored = m.get();
         assertEquals(revision, stored.getRevision());
         assertEquals(item(v1), stored.getItem());
+    }
+
+    /**
+     * The writer's own read gives the slice and the revision an Update or Delete must name;
+     * a write that names any other revision is ABORTED and changes nothing (tacplus#1275).
+     */
+    @Test
+    void getGivesTheRevisionAWriteMustNameAndAStaleOneIsAborted() throws Exception {
+        Member m = member(new InMemoryRedoLog());
+        var get = Configpush.GetTenantSliceRecordRequest.newBuilder()
+                .setSliceField(KERNEL_FIELD).setTargetTenant(TID).build();
+        refuses(Status.Code.NOT_FOUND, () -> writer.getTenantSliceRecord(get));
+        ByteString v1 = ByteString.copyFromUtf8("v1");
+        ByteString v2 = ByteString.copyFromUtf8("v2");
+        long first = create(v1);
+        var read = writer.getTenantSliceRecord(get);
+        assertEquals(item(v1), read.getItem());
+        assertEquals(first, read.getRevision());
+
+        long second = update(v2, read.getRevision());
+        assertTrue(second > first);
+        refuses(Status.Code.ABORTED, () -> update(ByteString.copyFromUtf8("lost"), first));
+        var delete = Configpush.DeleteTenantSliceRecordRequest.newBuilder()
+                .setSliceField(KERNEL_FIELD).setTargetTenant(TID);
+        refuses(Status.Code.ABORTED, () -> writer.deleteTenantSliceRecord(delete.setExpectedRevision(first).build()));
+        read = writer.getTenantSliceRecord(get);
+        assertEquals(item(v2), read.getItem());
+        assertEquals(second, read.getRevision());
+        var plane = m.get();
+        assertEquals(plane.getItem(), read.getItem(), "the writer reads what the S2S plane reads");
+        assertEquals(plane.getRevision(), read.getRevision());
+
+        long gone = writer.deleteTenantSliceRecord(delete.setExpectedRevision(second).build()).getRevision();
+        assertTrue(gone > second);
+        refuses(Status.Code.NOT_FOUND, () -> writer.getTenantSliceRecord(get));
+        refuses(Status.Code.NOT_FOUND, () -> writer.deleteTenantSliceRecord(delete.setExpectedRevision(second).build()));
     }
 
     @Test
@@ -386,7 +434,10 @@ class TenantSliceRecordPushTest {
 
         assertTrue(own.createTenantSliceRecord(request).getRevision() > 0);
         refuses(Status.Code.PERMISSION_DENIED, () -> own.deleteTenantSliceRecord(
-                Configpush.DeleteTenantSliceRecordRequest.newBuilder().setTargetTenant(TID).setSliceField(KERNEL_FIELD).build()));
+                Configpush.DeleteTenantSliceRecordRequest.newBuilder().setTargetTenant(TID).setSliceField(KERNEL_FIELD)
+                        .setExpectedRevision(1).build()));
+        refuses(Status.Code.PERMISSION_DENIED, () -> own.getTenantSliceRecord(
+                Configpush.GetTenantSliceRecordRequest.newBuilder().setTargetTenant(TID).setSliceField(KERNEL_FIELD).build()));
         assertEquals(1, handlerCalls.get());
     }
 
@@ -400,8 +451,8 @@ class TenantSliceRecordPushTest {
         InMemoryRedoLog redo = new InMemoryRedoLog();
         Member before = member(redo);
         ByteString settings = ByteString.copyFromUtf8("kernel-tenant-settings-v2");
-        create(ByteString.copyFromUtf8("kernel-tenant-settings-v1"));
-        long revision = update(settings);
+        long created = create(ByteString.copyFromUtf8("kernel-tenant-settings-v1"));
+        long revision = update(settings, created);
         before.close();
 
         Member after = member(redo);

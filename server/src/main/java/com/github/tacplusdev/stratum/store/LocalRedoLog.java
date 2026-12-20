@@ -21,8 +21,6 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.zip.CRC32C;
 
-import io.grpc.Status;
-
 import com.github.tacplusdev.stratum.model.chassis.diskstore.AppendLog;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoAppend;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoReplayEntry;
@@ -138,9 +136,6 @@ final class LocalRedoLog implements RedoLog, AutoCloseable {
     public synchronized CompletableFuture<Void> append(RedoAppend op) {
         try {
             requireOwner();
-            if (op.getDurability() == Durability.DURABILITY_REMOTE) {
-                throw Status.FAILED_PRECONDITION.withDescription("local journal has no second site").asRuntimeException();
-            }
             if (next == 0 || op.getSeq() != next || op.getDurability() != Durability.DURABILITY_LOCAL) {
                 throw new IllegalStateException("expected a local append at the next replayed sequence");
             }
