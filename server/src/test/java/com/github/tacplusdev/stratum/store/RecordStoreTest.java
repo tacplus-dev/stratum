@@ -160,6 +160,8 @@ class RecordStoreTest {
     void watchMustRelistEvenAtLastReservedRevision(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
             throws Exception {
         var first = started(new LocalRedoLog(volume));
+        assertEquals(ProtoException.OUT_OF_RANGE, code(() -> first.watchRevision(TYPE, 1, () -> 0)),
+                "an empty store cannot prove a nonzero cursor");
         long reserved = write(first, insert(cert("a", 1))) + RecordStore.REVISION_FLOOR_STEP;
         first.shutdown();
         members.get(0).shutdown();

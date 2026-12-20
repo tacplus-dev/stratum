@@ -265,8 +265,11 @@ write per member.
   runs the reign's reset).
 - **Resume** within the last 4096 changes per record type (`ChangeFeed.HISTORY`); older is `OUT_OF_RANGE`.
 - **A reign restores rows, not their change history.** A watch resuming from a revision issued before it is
-  answered `OUT_OF_RANGE` (`RecordStore.watchRevision`), and re-watches from 0. Only the sequencer, which ran
-  the replay, holds that floor; another member does not refuse such a resume yet (a known gap).
+  answered `OUT_OF_RANGE` (`RecordStore.watchRevision`), and re-watches from 0. The sequencer publishes
+  the replay floor in `stratum.meta` for every member, separately from the durable revision floor. Watches
+  retry with `UNAVAILABLE` until it is published. A cursor ahead of the snapshot also gets `OUT_OF_RANGE`,
+  including a nonzero cursor on a new, empty store. If a sequencer loses the previous replay marker,
+  it skips the revision just above the reserved range, which a cold snapshot could already have used.
 - A watch is held to the caller's namespace; a fleet-wide (`/system`) caller sees every namespace.
 
 ## Soft-deletion expiry and purge
