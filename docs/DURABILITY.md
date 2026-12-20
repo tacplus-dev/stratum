@@ -243,7 +243,12 @@ write per member.
 - **Only applied writes**, which are only writes W members hold. A refused write is never delivered.
 - **Revision order**, on a Hazelcast reliable topic (`stratum.changes`).
 - **Snapshot, then changes.** A watch from 0 sends the rows in memory, then the changes after the feed
-  revision read before the scan.
+  revision read before the scan. For a type with no namespace that revision is raised to its rows' own
+  revisions, read after the scan, since a replayed or newly joined member's feed has delivered none of them;
+  but never past the store's last applied revision read before the scan (`stratum.meta`, `last_revision`).
+  The store applies writes in revision order and sets that revision only once a write's rows are in, so the
+  scan holds every change at or below it. A change that lands during the scan is above it, and the feed hands
+  it on: a row's revision read after the scan alone could skip it.
 - **Resume** within the last 4096 changes per record type (`ChangeFeed.HISTORY`); older is `OUT_OF_RANGE`.
 - **A reign restores rows, not their change history.** A watch resuming from a revision issued before it is
   answered `OUT_OF_RANGE` (`RecordStore.watchRevision`), and re-watches from 0.
@@ -382,10 +387,22 @@ decimal value, or one too large to be milliseconds, is refused, never defaulted.
   overflow, reset and cut of a change that may carry a deadline moves it. A type with no grace passes no
   check (`RecordStore.deliverable`), since none of its changes carries a deadline. The check does not wait for the journal's
   floor: rejecting reveals nothing, and the relist's snapshot hides the row only as every read does. The
-  guarantee ends at that hand-off: a frame the transport has already taken is not recalled. A snapshot
-  item is not checked again: a row read live into a watch's snapshot is sent even if it expires before a
-  slow watcher takes it.
-  These relists are conservative and per type (a soft deletion in one namespace relists every namespace's
+  guarantee ends at that hand-off: a frame the transport has already taken is not recalled. Each snapshot
+  item of a `Watch<T>Changes` is checked the same way right before it is sent (`WatchSource.itemDeliverable`,
+  tacplus#1321; `RecordStore.itemDeliverable`). If it fails, the item is not sent and the watcher gets the relist
+  signal, with no later item and no snapshot_done. While the row still holds the item's bytes, its stamp
+  decides: the item fails once the store's time has reached the row's deadline. Once the row has changed since
+  the snapshot read it, the item fails when the row is gone (a purge takes the stamp with the row, and its change
+  may not have reached this member's feed yet), when this member's feed does not hold the row's latest change
+  yet, or when a change of the row after the snapshot's revision has expired (`ChangeFeed.itemDeliverable`) or
+  the row's current stamp has. So a row the snapshot read live, whose soft deletion has since expired, is not
+  sent either. A cut-through past the snapshot's revision fails every changed row's item. A clock that cannot
+  tell fails any item whose row can expire. A fresh snapshot reads current bytes, so none of this rejects it for
+  good. Unlike the change check, this one is per row. It reads the row's stamp and the row itself for every item
+  of a type with a grace (from `stratum.deleted-at` and the type's map), and the dormant disk tier's cold rows,
+  which are not in the map, would fail. The query-handle `Watch<T>` (a snapshot of the handle's matches and no
+  changes) checks each item the same way, against the changes after the feed revision read before its scan.
+  The change relists are conservative and per type (a soft deletion in one namespace relists every namespace's
   resumes). When the feed ends a subscription, the generated runtime closes that scope's stream: every
   client on that scope sees a clean end of stream, not the reason, and must watch again on its own. A watcher that received a soft deletion before its
   deadline gets no event when it expires: it holds the flagged row until the purge ends its watch (below),
@@ -427,8 +444,6 @@ with its namespace, and every member's claim (and the disk behind it) must be de
 
 ## Known gaps (stratum#87)
 
-- **A watch snapshot's rows are not checked again before they are sent** (above): the per-delivery check
-  covers changes only.
 - **MEMORY writes are per cluster lifetime.** They are not in the log, so a full restart loses them by
   definition.
 - **Point-in-time restore** is done by editing the journals by hand.

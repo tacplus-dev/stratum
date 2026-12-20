@@ -306,4 +306,44 @@ class ChangeFeedTest {
         assertTrue(cut.deliverable(TYPE, 3));
         ((AutoCloseable) late).close();
     }
+
+    /**
+     * A snapshot item waits in the generated watch like a buffered change, and the watch asks
+     * {@link ChangeFeed#itemDeliverable} right before it sends one (tacplus#1321): an expired change of the item's
+     * row after the snapshot's revision (a soft deletion, or the purge of one) rejects it, since the item may be
+     * that row's earlier bytes. Per row. Once a change after the snapshot that may expire has left the history,
+     * every item of the type is rejected, since it may have been any row's.
+     */
+    @Test
+    @Timeout(10)
+    void aSnapshotItemIsRejectedOnceALaterChangeOfItsRowHasExpired() {
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        ChangeFeed feed = new ChangeFeed(() -> {
+            if (now.get() < 0) {
+                throw new IllegalStateException("invalid clock");
+            }
+            return now.get();
+        }, ChangeFeedTest::neverHeld);
+        feed.deliver(row("a", 1, 1500));
+        feed.deliver(row("a", 2, 0));
+        feed.deliver(row("b", 3, 1500));
+        assertTrue(feed.itemDeliverable(TYPE, "b", 1), "b's deletion after the snapshot, before its deadline");
+        now.set(1500);
+        assertFalse(feed.itemDeliverable(TYPE, "b", 1), "b's deletion after the snapshot has expired");
+        assertTrue(feed.itemDeliverable(TYPE, "b", 3), "a snapshot that read the deletion: its stamp decides");
+        assertTrue(feed.itemDeliverable(TYPE, "a", 1),
+                "a's expired change is the snapshot's own state, and a's change after it cannot expire");
+        assertTrue(feed.itemDeliverable(TYPE, "c", 1), "another row's expiry does not reject it");
+        now.set(-1);
+        assertFalse(feed.itemDeliverable(TYPE, "b", 1), "a clock that cannot tell rejects it");
+        assertTrue(feed.itemDeliverable(TYPE, "a", 1), "and asks no clock for a row with no later change that expires");
+
+        now.set(1000);
+        ChangeFeed reset = new ChangeFeed(now::get, ChangeFeedTest::neverHeld);
+        reset.deliver(row("a", 1, 0));
+        reset.deliver(row("b", 2, 1500));
+        reset.endAll("reign");
+        assertFalse(reset.itemDeliverable(TYPE, "a", 1), "a dropped change after the snapshot may have been a's");
+        assertTrue(reset.itemDeliverable(TYPE, "a", 2), "a snapshot after it");
+    }
 }

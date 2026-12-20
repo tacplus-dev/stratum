@@ -291,6 +291,47 @@ public final class ChangeFeed {
     }
 
     /**
+     * The feed's part of the check on a snapshot item (tacplus#1321), the row of {@code type} at {@code mapKey}
+     * as a snapshot read it, whose watch resumes after {@code revision}: false once the store's time has reached
+     * the deadline of a change of that row after {@code revision} (a soft deletion, or the purge or delete of one),
+     * or when the store's clock cannot tell, since the item may be that row's earlier bytes. False too when the
+     * type's cut-through is past {@code revision}: a change after the snapshot that may expire has left the
+     * history, and it may have been this row's. The store asks it only for a row that has changed since the
+     * snapshot read it, and judges the row's stamp itself ({@link RecordStore#itemDeliverable}). Per row, unlike
+     * {@link #deliverable}: an item is the row's state, not a change, so only that row's later changes can make
+     * it expired bytes.
+     */
+    public synchronized boolean itemDeliverable(String type, String mapKey, long revision) {
+        if (cutThrough.getOrDefault(type, 0L) > revision) {
+            return false;
+        }
+        Deque<Change> h = history.get(type);
+        if (h == null) {
+            return true;
+        }
+        long now = 0;
+        for (Iterator<Change> it = h.descendingIterator(); it.hasNext(); ) {
+            Change c = it.next();
+            if (c.revision <= revision) {
+                break;
+            }
+            if (c.deadlineMs > 0 && c.mapKey.equals(mapKey)) {
+                if (now == 0) {
+                    try {
+                        now = clock.getAsLong();
+                    } catch (RuntimeException invalidClock) {
+                        return false;
+                    }
+                }
+                if (now >= c.deadlineMs) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
      * A change leaves the history unhanded-on for good (an overflow, {@link #endAll}). One whose row
      * can expire is then treated as expired, so a resume from before it relists. Called holding this.
      */

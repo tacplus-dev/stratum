@@ -464,9 +464,121 @@ class RecordStoreTest {
         assertTrue(graced.deliverable(TYPE, (Long r) -> r) != null);
         assertThrows(IllegalArgumentException.class, () -> graced.deliverable("no.Such", (Long r) -> r),
                 "never left unchecked");
+        assertTrue(graced.itemDeliverable(TYPE, 0) != null);
+        assertThrows(IllegalArgumentException.class, () -> graced.itemDeliverable("no.Such", 0),
+                "never left unchecked");
         restart();
         var plain = clocked(flaggedTypes(null), volume, now);
         assertNull(plain.deliverable(TYPE, (Long r) -> r), "no change of a type with no grace carries a deadline");
+        assertNull(plain.itemDeliverable(TYPE, 0), "no row of a type with no grace expires");
+    }
+
+    /**
+     * The generated watch holds a snapshot item until the watcher's transport takes it, and asks the plane's
+     * {@code WatchSource.itemDeliverable} right before it sends it (tacplus#1321). An item whose row's deadline
+     * the store's time has reached is never sent: the item's own soft deletion, and the soft deletion of a row the
+     * snapshot read live, before its purge and after it. Every other item still is, and a clock that cannot tell
+     * rejects every item whose row can expire.
+     */
+    @Test
+    @Timeout(30)
+    void aSnapshotItemIsNeverDeliveredPastItsRowsDeadline(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var s = clocked(types, volume, now);
+        var registry = new java.util.HashMap<String, StratumRecordMaps.Handle>();
+        var plane = new StratumRecordMaps(() -> new StratumStores(s.hazelcast()), () -> s, () -> registry);
+        put(s, type, cert("x", 0));
+        put(s, type, cert("a", 1));
+        long bLive = put(s, type, cert("b", 0));
+        waitFor(() -> s.feed().lastRevision(TYPE) == bLive);
+        var source = plane.watchLetsEncryptCertChanges(null,
+                Query.WatchLetsEncryptCertChangesRequest.newBuilder().setNamespace(NS).build());
+        var items = new java.util.HashMap<String, LetsEncryptCert>();
+        source.snapshot.forEachRemaining(i -> items.put(i.getCertSetId(), i));
+        assertEquals(java.util.Set.of("x", "a", "b"), items.keySet());
+        for (var i : items.values()) {
+            assertTrue(source.itemDeliverable.test(i), "within the grace every item is delivered: " + i);
+        }
+
+        now.set(1200);
+        long bDeleted = put(s, type, cert("b", 1));
+        waitFor(() -> s.feed().lastRevision(TYPE) == bDeleted);
+        assertTrue(source.itemDeliverable.test(items.get("b")), "b's deletion after the snapshot, within its grace");
+        now.set(-1);
+        assertFalse(source.itemDeliverable.test(items.get("a")), "a clock that cannot tell rejects it");
+        assertFalse(source.itemDeliverable.test(items.get("b")), "a clock that cannot tell rejects it");
+        assertTrue(source.itemDeliverable.test(items.get("x")), "and asks no clock for a row that cannot expire");
+
+        now.set(1500);
+        assertFalse(source.itemDeliverable.test(items.get("a")), "the item's own deadline");
+        assertTrue(source.itemDeliverable.test(items.get("b")));
+        assertTrue(source.itemDeliverable.test(items.get("x")));
+
+        now.set(1700);
+        assertFalse(source.itemDeliverable.test(items.get("b")),
+                "the live bytes the snapshot read of a row whose later deletion has expired");
+        // A purge removes the row and its stamp at once, and its change reaches this member's feed later, through
+        // the topic. Holding the feed's monitor keeps it out (ChangeFeed.deliver takes it) while the items are
+        // asked, so that window is not left to timing.
+        synchronized (s.feed()) {
+            assertEquals(2, s.purgeExpired());
+            assertFalse(source.itemDeliverable.test(items.get("a")), "purged, before the feed holds the purge");
+            assertFalse(source.itemDeliverable.test(items.get("b")), "purged, before the feed holds the purge");
+            put(s, type, cert("a", 0));
+            assertFalse(source.itemDeliverable.test(items.get("a")),
+                    "the purged row's bytes, while a new row holds its key and the feed holds neither change");
+        }
+        long later = put(s, type, cert("z", 0));
+        waitFor(() -> s.feed().lastRevision(TYPE) == later);
+        assertFalse(source.itemDeliverable.test(items.get("a")), "the purged row's bytes, once the feed holds it");
+        assertFalse(source.itemDeliverable.test(items.get("b")), "after its purge");
+        assertTrue(source.itemDeliverable.test(items.get("x")));
+    }
+
+    /**
+     * The query handle's {@code Watch<T>}, a snapshot of the handle's matches and no changes, asks the same check
+     * of each item right before it is sent (tacplus#1321): against the item's own deadline, and against a change
+     * of its row after the feed revision read before its scan.
+     */
+    @Test
+    @Timeout(30)
+    void aQueryHandleWatchItemIsNeverDeliveredPastItsRowsDeadline(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path volume) throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var s = clocked(types, volume, now);
+        var registry = new java.util.HashMap<String, StratumRecordMaps.Handle>();
+        var plane = new StratumRecordMaps(() -> new StratumStores(s.hazelcast()), () -> s, () -> registry);
+        put(s, type, cert("x", 0));
+        put(s, type, cert("a", 1));
+        long bLive = put(s, type, cert("b", 0));
+        waitFor(() -> s.feed().lastRevision(TYPE) == bLive);
+        var caller = new Caller("{\"namespace\":\"" + NS + "\"}", "");
+        var handle = plane.createLetsEncryptCertQuery(caller,
+                Query.OpenLetsEncryptCertQueryRequest.newBuilder().setIncludeDeleted(true).build());
+        var source = plane.watchLetsEncryptCert(caller, handle);
+        var items = new java.util.HashMap<String, LetsEncryptCert>();
+        source.snapshot.forEachRemaining(i -> items.put(i.getCertSetId(), i));
+        assertEquals(java.util.Set.of("x", "a", "b"), items.keySet());
+        for (var i : items.values()) {
+            assertTrue(source.itemDeliverable.test(i), "within the grace every item is delivered: " + i);
+        }
+
+        now.set(1200);
+        long bDeleted = put(s, type, cert("b", 1));
+        waitFor(() -> s.feed().lastRevision(TYPE) == bDeleted);
+        assertTrue(source.itemDeliverable.test(items.get("b")), "b's deletion after the snapshot, within its grace");
+        now.set(1500);
+        assertFalse(source.itemDeliverable.test(items.get("a")), "the item's own deadline");
+        assertTrue(source.itemDeliverable.test(items.get("x")));
+        now.set(1700);
+        assertFalse(source.itemDeliverable.test(items.get("b")),
+                "the live bytes the snapshot read of a row whose later deletion has expired");
+        assertTrue(source.itemDeliverable.test(items.get("x")));
     }
 
     @Test
@@ -1789,6 +1901,101 @@ class RecordStoreTest {
     }
 
     /**
+     * The snapshot-item check through the real generated stream (tacplus#1321): the generated RecordMap wrapper
+     * served over gRPC, the generated plane, and this store. Every row of the snapshot is a soft deletion within
+     * its grace when the watch reads it, and the watcher lags: its snapshot is far larger than its flow-control
+     * window, so its stream waits on the transport. Once the deadline has passed it gets OUT_OF_RANGE instead of
+     * the rest of its snapshot, and no snapshot_done: no row is handed to its transport past the row's deadline.
+     * The same holds for a lagging query-handle {@code Watch<T>}, a snapshot with no changes.
+     */
+    @Test
+    @Timeout(60)
+    void aLaggingWatcherIsRelistedOverTheGeneratedStreamInsteadOfGivenAnExpiredSnapshotItem(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path volume) throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var s = clocked(types, volume, now);
+        var filler = com.google.protobuf.ByteString.copyFrom(new byte[16 * 1024]);
+        int big = 40;
+        for (int i = 0; i < big; i++) {
+            put(s, type, cert("big" + i, 1).toBuilder()
+                    .setCertmagicState(CertMagicState.newBuilder().setValue(filler)).build());
+        }
+
+        Authorizer authorizer = new Authorizer(sink -> { }) {
+            @Override
+            public TokenWrapper authorize(String fullMethod, Object request) throws ProtoException {
+                String header = Authorizer.AUTH_HEADER_CTX_KEY.get();
+                if (header == null || header.isEmpty()) {
+                    return null;
+                }
+                TokenWrapper tw = TokenWrapper.parse(header.replaceFirst("^Bearer ", ""));
+                Auth.recordVerifiedToken(tw);
+                return tw;
+            }
+        };
+        authorizer.setHostIdentity(NS, "spiffe://cav" + NS + "/services/stratum");
+        var registry = new java.util.concurrent.ConcurrentHashMap<String, StratumRecordMaps.Handle>();
+        var plane = new StratumRecordMaps(() -> new StratumStores(s.hazelcast()), () -> s, () -> registry);
+        Server server = NettyServerBuilder.forPort(0)
+                .addService(ServerInterceptors.intercept(new RecordMap(plane, authorizer),
+                        Authorizer.headerCaptureInterceptor()))
+                .build()
+                .start();
+        var b64 = java.util.Base64.getUrlEncoder().withoutPadding();
+        String token = b64.encodeToString("{\"alg\":\"none\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                + "." + b64.encodeToString(("{\"namespace\":\"" + NS + "\",\"sub\":\"spiffe://cav" + NS
+                        + "/services/letsencrypt\"}").getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                + ".stub-signature";
+        Metadata md = new Metadata();
+        md.put(Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER), "Bearer " + token);
+        // A window a small part of the snapshot, so its stream waits on the transport. Should the transport ever
+        // buffer the whole snapshot, every item goes out before the deadline and this test fails: never a false
+        // pass.
+        ManagedChannel lagging = NettyChannelBuilder.forTarget("localhost:" + server.getPort())
+                .negotiationType(NegotiationType.PLAINTEXT).flowControlWindow(64 * 1024).build();
+        ManagedChannel laggingQuery = NettyChannelBuilder.forTarget("localhost:" + server.getPort())
+                .negotiationType(NegotiationType.PLAINTEXT).flowControlWindow(64 * 1024).build();
+        Context.CancellableContext ctx = Context.current().withCancellation();
+        try {
+            var req = Query.WatchLetsEncryptCertChangesRequest.newBuilder().setTargetTenant("acme0001").build();
+            Iterator<Query.LetsEncryptCertWatchEvent> behind = ctx.call(() -> RecordMapGrpc.newBlockingStub(lagging)
+                    .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(md))
+                    .withDeadlineAfter(30, TimeUnit.SECONDS).watchLetsEncryptCertChanges(req));
+            var query = RecordMapGrpc.newBlockingStub(laggingQuery)
+                    .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(md));
+            var handle = query.createLetsEncryptCertQuery(Query.OpenLetsEncryptCertQueryRequest.newBuilder()
+                    .setTargetTenant("acme0001").setIncludeDeleted(true).build())
+                    .toBuilder().setTargetTenant("acme0001").build();
+            Iterator<Query.LetsEncryptCertWatchEvent> queried = ctx.call(() -> query
+                    .withDeadlineAfter(30, TimeUnit.SECONDS).watchLetsEncryptCert(handle));
+            // Their snapshots were read within the grace, and their streams have begun.
+            assertTrue(behind.next().hasSnapshotItem());
+            assertTrue(queried.next().hasSnapshotItem());
+
+            now.set(1500);
+            for (var watch : List.of(behind, queried)) {
+                int[] items = {1};
+                var relisted = assertThrows(StatusRuntimeException.class, () -> {
+                    while (true) {
+                        var e = watch.next();
+                        assertTrue(e.hasSnapshotItem(), "only items handed to the transport before the deadline: " + e);
+                        items[0]++;
+                    }
+                }, "the rest of the snapshot is not handed on past its rows' deadline");
+                assertEquals(Status.Code.OUT_OF_RANGE, relisted.getStatus().getCode());
+                assertTrue(items[0] < big, items[0] + " of " + big + " items");
+            }
+        } finally {
+            ctx.cancel(null);
+            lagging.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            laggingQuery.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
      * Whether {@code t} is parked (waiting or blocked) with a {@link RecordStore} frame on its stack. Matched
      * by class, not by method name, so renaming a method cannot turn a race test into a timeout. It matches
      * any wait in the store, so each caller says why its reader has only the one wait there: in these tests
@@ -2104,6 +2311,46 @@ class RecordStoreTest {
         assertEquals(deleted, s.scanSnapshot(TYPE, LetsEncryptCert.class, next),
                 "an empty snapshot still carries the feed revision");
         assertTrue(next.isEmpty());
+    }
+
+    /**
+     * A namespace-free watch's snapshot over the resident maps resumes after a revision whose every change its
+     * rows hold: a change that lands after the scan has read its row is handed on by the feed, never skipped
+     * (stratum#89). A store whose feed has delivered none of its rows (a replay) still puts its snapshot at or
+     * past each row's own revision.
+     */
+    @Test
+    @Timeout(30)
+    void aMapSnapshotNeverResumesPastAChangeItDoesNotHold(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var types = new StratumRecordTypes();
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var s = clocked(types, volume, now);
+        long first = put(s, type, cert("a", 1));
+        waitFor(() -> s.feed().lastRevision(TYPE) == first);
+        long[] changed = new long[1];
+        List<LetsEncryptCert> snapshot = new ArrayList<>() {
+            @Override
+            public boolean add(LetsEncryptCert row) {
+                boolean added = super.add(row);
+                changed[0] = CompletableFuture.supplyAsync(() -> put(s, type, cert("a", 2)))
+                        .orTimeout(10, TimeUnit.SECONDS).join();
+                return added;
+            }
+        };
+        long revision = s.scanSnapshot(TYPE, LetsEncryptCert.class, snapshot);
+        assertEquals(List.of(cert("a", 1)), snapshot);
+        assertTrue(revision < changed[0],
+                "the change after the scan read its row is handed on: snapshot " + revision + ", change " + changed[0]);
+
+        restart();
+        var replayed = clocked(types, volume, now);
+        assertEquals(0, replayed.feed().lastRevision(TYPE));
+        List<LetsEncryptCert> next = new ArrayList<>();
+        long cursor = replayed.scanSnapshot(TYPE, LetsEncryptCert.class, next);
+        assertEquals(List.of(cert("a", 2)), next);
+        assertEquals(changed[0], cursor, "a replayed row's own revision");
     }
 
     @Test
