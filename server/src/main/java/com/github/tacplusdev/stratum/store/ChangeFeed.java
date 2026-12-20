@@ -45,7 +45,7 @@ import io.grpc.Status;
  * whose cursor a cut passed before its subscription was made. A
  * live watch's drain normally takes a change as it is committed, so this mostly
  * catches changes taken late (a replay); what the generated watch runtime has
- * already buffered is beyond this feed (docs/DURABILITY.md).
+ * already buffered it checks again before each delivery ({@link #deliverable}).
  */
 public final class ChangeFeed {
 
@@ -244,6 +244,50 @@ public final class ChangeFeed {
             }
         }
         return false;
+    }
+
+    /**
+     * Whether the change of {@code type} at {@code revision}, taken from this feed and buffered since, may still
+     * be handed to a watcher: the generated watch asks right before each delivery, replays from its buffer
+     * included, and a change this rejects ends that watcher's stream with the relist signal. False once the
+     * store's time has reached the deadline of any change of the type at or after it, or when the store's clock
+     * cannot tell: a change buffered before a soft deletion expired may hold the expired row's bytes (an earlier,
+     * live write of the row), and the watcher must not get them after the deadline. Per type, like
+     * {@link #resumeMustRelist}: conservative. A change at or below the type's cut-through is rejected too: every
+     * overflow, reset and cut of a change that may carry a deadline moves it, so a deadline that has left the
+     * history still rejects every change before it.
+     *
+     * <p>It does not wait for the journal's floor ({@code hold}): rejecting reveals nothing, and the relist's
+     * snapshot hides the row only as every read does, once the floor holds (D5).
+     */
+    public synchronized boolean deliverable(String type, long revision) {
+        if (revision <= cutThrough.getOrDefault(type, 0L)) {
+            return false;
+        }
+        Deque<Change> h = history.get(type);
+        if (h == null) {
+            return true;
+        }
+        long now = 0;
+        for (Iterator<Change> it = h.descendingIterator(); it.hasNext(); ) {
+            Change c = it.next();
+            if (c.revision < revision) {
+                break;
+            }
+            if (c.deadlineMs > 0) {
+                if (now == 0) {
+                    try {
+                        now = clock.getAsLong();
+                    } catch (RuntimeException invalidClock) {
+                        return false;
+                    }
+                }
+                if (now >= c.deadlineMs) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     /**

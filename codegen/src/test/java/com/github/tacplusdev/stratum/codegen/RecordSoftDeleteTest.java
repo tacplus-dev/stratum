@@ -4,6 +4,7 @@ package com.github.tacplusdev.stratum.codegen;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -133,7 +134,7 @@ class RecordSoftDeleteTest {
             Path root = Files.createTempDirectory(dir, "type");
             RecordStoreGenerator.generate(root, List.of(discover(root, body)));
             var types = Files.readString(root.resolve(HOST_PKG).resolve("StratumRecordTypes.java"));
-            assertEquals(body.equals(MARKED_BODY), types.contains(".getIsDeleted());"));
+            assertEquals(body.equals(MARKED_BODY), types.contains(".getIsDeleted(),"));
         }
     }
 
@@ -280,6 +281,117 @@ class RecordSoftDeleteTest {
         for (String op : List.of("createDemoEventQuery", "deleteDemoEventQuery")) {
             assertFalse(bodyOf(src, op).contains("getIsDeleted()"),
                     op + " must not filter rows:\n" + bodyOf(src, op));
+        }
+    }
+
+    // ----- (d) expiry and purge: the grace, and the watch's per-delivery check (stratum#89) -----
+
+    /** MARKED_BODY with a residency clause in its (spec.record) literal. */
+    private static String withResidency(String residency) {
+        return MARKED_BODY.replace("option (spec.record) = {key: \"event_id\"};",
+                "option (spec.record) = {key: \"event_id\" " + residency + "};");
+    }
+
+    @Test
+    void theGraceIsReadFromTheRecordsResidencyAndDefaultsLikeTacplus(@TempDir Path dir) throws IOException {
+        assertEquals(3600, discover(dir.resolve("set"),
+                withResidency("residency: {idle_seconds: 60 deleted_max_age_seconds: 3600}")).deletedMaxAgeSeconds);
+        assertEquals(2592000, discover(dir.resolve("none"), MARKED_BODY).deletedMaxAgeSeconds,
+                "unset: the platform default");
+        assertEquals(2592000, discover(dir.resolve("zero"),
+                withResidency("residency: {deleted_max_age_seconds: 0}")).deletedMaxAgeSeconds,
+                "0 is the platform default, never \"never\"");
+        assertEquals(2592000, discover(dir.resolve("idle"),
+                withResidency("residency: {idle_seconds: 3600}")).deletedMaxAgeSeconds,
+                "the idle clock is not the purge clock");
+        assertEquals(2592000, discover(dir.resolve("comment"), MARKED_BODY.replace("string event_id = 1;",
+                "string event_id = 1; // deleted_max_age_seconds: 5")).deletedMaxAgeSeconds,
+                "only the (spec.record) literal declares it");
+    }
+
+    /** A purge cannot be undone: a declared grace is read exactly, or generation is refused. */
+    @Test
+    void aDeclaredGraceIsNeverDefaulted(@TempDir Path dir) throws IOException {
+        assertEquals(7776000, discover(dir.resolve("spaced"),
+                withResidency("residency: {deleted_max_age_seconds : 7776000}")).deletedMaxAgeSeconds,
+                "text format allows space before the colon");
+        for (var residency : List.of(
+                "residency: {deleted_max_age_seconds: 0x15180}",
+                "residency: {deleted_max_age_seconds: 1.5}",
+                "residency: {deleted_max_age_seconds: 010}",
+                "residency: {deleted_max_age_seconds: -1}",
+                "residency: {deleted_max_age_seconds: 3600 deleted_max_age_seconds: 60}",
+                "residency: {deleted_max_age_seconds: 9223372036854776}",
+                "residency: {deleted_max_age_seconds: 99999999999999999999}")) {
+            Path tree = Files.createTempDirectory(dir, "refused");
+            var refused = assertThrows(IOException.class, () -> discover(tree, withResidency(residency)), residency);
+            assertTrue(refused.getMessage().contains("demo.DemoEvent"), refused.getMessage());
+        }
+        assertEquals(9223372036854775L, discover(dir.resolve("largest"),
+                withResidency("residency: {deleted_max_age_seconds: 9223372036854775}")).deletedMaxAgeSeconds,
+                "the largest grace that is still milliseconds");
+    }
+
+    /** A grace commented out inside the literal declares nothing, so it is never read as the declared one. */
+    @Test
+    void aCommentInsideTheLiteralDeclaresNoGrace(@TempDir Path dir) throws IOException {
+        assertEquals(2592000, discover(dir.resolve("line"), withResidency(
+                "residency: {idle_seconds: 60 // deleted_max_age_seconds: 60\n}")).deletedMaxAgeSeconds,
+                "a line comment: the platform default");
+        assertEquals(2592000, discover(dir.resolve("block"), withResidency(
+                "residency: {idle_seconds: 60 /* deleted_max_age_seconds: 60 */}")).deletedMaxAgeSeconds,
+                "a block comment: the platform default");
+        assertEquals(3600, discover(dir.resolve("both"), withResidency(
+                "residency: {/* deleted_max_age_seconds: 60\n */ deleted_max_age_seconds: 3600}")).deletedMaxAgeSeconds,
+                "the declared grace, not the commented-out one");
+        // A "//" inside a block comment: the line pass cuts the comment short and would hide the real grace.
+        for (var residency : List.of(
+                "residency: {/* x // */ deleted_max_age_seconds: 7776000}\n",
+                "residency: {/* x\n // y */ deleted_max_age_seconds: 7776000}\n")) {
+            Path tree = Files.createTempDirectory(dir, "cut");
+            var refused = assertThrows(IOException.class, () -> discover(tree, withResidency(residency)), residency);
+            assertTrue(refused.getMessage().contains("demo.DemoEvent"), refused.getMessage());
+        }
+    }
+
+    @Test
+    void aMarkedTypePassesItsGraceToTheStoreAndAnUnmarkedOneNone(@TempDir Path dir) throws IOException {
+        Path marked = dir.resolve("marked");
+        RecordStoreGenerator.generate(marked, List.of(discover(marked,
+                withResidency("residency: {deleted_max_age_seconds: 3600}"))));
+        String types = Files.readString(marked.resolve(HOST_PKG).resolve("StratumRecordTypes.java"));
+        assertTrue(types.contains(".getIsDeleted(),\n            java.time.Duration.ofSeconds(3600L));"), types);
+
+        Path defaulted = dir.resolve("defaulted");
+        RecordStoreGenerator.generate(defaulted, List.of(discover(defaulted, MARKED_BODY)));
+        types = Files.readString(defaulted.resolve(HOST_PKG).resolve("StratumRecordTypes.java"));
+        assertTrue(types.contains("java.time.Duration.ofSeconds(2592000L));"), types);
+
+        Path unmarked = dir.resolve("unmarked");
+        RecordStoreGenerator.generate(unmarked, List.of(discover(unmarked,
+                UNMARKED_BODY.replace("option (spec.record) = {key: \"event_id\"};",
+                        "option (spec.record) = {key: \"event_id\" residency: {deleted_max_age_seconds: 3600}};"))));
+        types = Files.readString(unmarked.resolve(HOST_PKG).resolve("StratumRecordTypes.java"));
+        assertFalse(types.contains("Duration"), "no soft deletion to expire, so no grace:\n" + types);
+    }
+
+    @Test
+    void aMarkedTypeAtMemoryDurabilityIsRefused(@TempDir Path dir) throws IOException {
+        RecordDiscovery.RecordDecl memory = discover(dir, withResidency("durability: DURABILITY_MEMORY"));
+        assertEquals("DURABILITY_MEMORY", memory.durability);
+        var refused = assertThrows(IOException.class,
+                () -> RecordStoreGenerator.generate(dir.resolve("out"), List.of(memory)));
+        assertTrue(refused.getMessage().contains("DURABILITY_MEMORY"), refused.getMessage());
+    }
+
+    @Test
+    void everyChangeWatchAsksTheFeedRightBeforeEachDelivery(@TempDir Path dir) throws IOException {
+        for (var body : List.of(MARKED_BODY, UNMARKED_BODY)) {
+            String watch = bodyOf(generate(Files.createTempDirectory(dir, "type"), body), "watchDemoEventChanges");
+            // The store passes no check for a type with no grace (RecordStore.deliverable).
+            assertTrue(watch.contains("                }), null, null,\n"
+                    + "                store.deliverable(\"demo.DemoEvent\", Demoquery.DemoEventWatchChange::getRevision));"),
+                    watch);
         }
     }
 
