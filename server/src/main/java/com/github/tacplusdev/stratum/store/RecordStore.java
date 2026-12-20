@@ -126,6 +126,7 @@ public final class RecordStore {
 
     static final String APPLIED_SEQ = "applied_seq";
     static final String LAST_REVISION = "last_revision";
+    static final String WATCH_FLOOR = "watch_floor";
     static final String REPLAYED = "replayed";
     /**
      * The journal's clock floor as the sequencer last published it (D5): at least
@@ -216,7 +217,6 @@ public final class RecordStore {
     private long nextRevision;
     /** The revision floor appended to the log; no revision above it is handed out before it is acked. */
     private long revisionFloor;
-    private long recoveredThrough;
     /** The clock floor appended to the journal, acked or not. */
     private long appendedClockFloor;
     /**
@@ -496,7 +496,13 @@ public final class RecordStore {
         gate.readLock().lock();
         try {
             long reign = requireReadable();
-            if (fromRevision > 0 && fromRevision < recoveredThrough) {
+            // Only the sequencer replays. A peer has no local recovery marker, and a nonzero
+            // resume skips the snapshot even if the peer's change history is empty.
+            Long floor = meta.get(WATCH_FLOOR);
+            if (floor == null) {
+                throw new ProtoException(ProtoException.UNAVAILABLE, "watch replay is not complete; retry");
+            }
+            if (fromRevision > 0 && fromRevision < floor) {
                 throw new ProtoException(ProtoException.OUT_OF_RANGE,
                         "watch predates local replay; request a fresh snapshot from revision zero");
             }
@@ -517,10 +523,14 @@ public final class RecordStore {
             RecordType t = types.byName(type);
             boolean resident = t != null && (localIndex == null || t.durability() == Durability.DURABILITY_MEMORY);
             long applied = resident ? meta.getOrDefault(LAST_REVISION, 0L) : 0;
-            long revision = Math.max(Math.max(recoveredThrough, applied), snapshot.getAsLong());
+            long revision = Math.max(Math.max(floor, applied), snapshot.getAsLong());
             // A loss of partitions during the scan may have left rows out of it: refused, as one before it is,
             // also once a reign has rebuilt the maps since.
             requireStillReadable(reign);
+            if (fromRevision > revision) {
+                throw new ProtoException(ProtoException.OUT_OF_RANGE,
+                        "watch cursor is ahead of the store; request a fresh snapshot from revision zero");
+            }
             return revision;
         } finally {
             releaseShared();
@@ -803,6 +813,9 @@ public final class RecordStore {
         boolean rebuild = redo.rebuildsOnReplay();
         inSync = false;
         redo.reset();
+        // Peers can become readable before replay() returns. Withhold the old floor until the new
+        // one is published so no watch can resume across a replay that has cleared the history.
+        Long previous = localJournal ? meta.remove(WATCH_FLOOR) : null;
         Replay r = new Replay(rebuild ? 0 : applied, fresh, rebuild);
         long started = System.currentTimeMillis();
         try {
@@ -833,8 +846,9 @@ public final class RecordStore {
             revisionFloor = nextRevision - 1;
             // Warm replay may retain unlogged rows. Only a cold start,
             // which loses those rows, takes the marker above the reserved
-            // range. Keep that marker on retries before the next write.
-            if (localJournal && revisionFloor > 0 && (fresh || recoveredThrough > revisionFloor)) {
+            // range. Preserve that marker on retries. A lost floor (e.g. the previous sequencer died
+            // during replay) may also have issued it, so the next write must skip it too.
+            if (localJournal && revisionFloor > 0 && (fresh || previous == null || previous > revisionFloor)) {
                 nextRevision++;
             }
             nextTicket = 0;
@@ -853,8 +867,10 @@ public final class RecordStore {
         // Keep the derived snapshot marker out of the durable high-water
         // calculation. Replaying the same journal must yield the same marker.
         meta.set(LAST_REVISION, revisionFloor);
+        if (localJournal) {
+            meta.set(WATCH_FLOOR, nextRevision - 1);
+        }
         meta.set(REPLAYED, 1L);
-        recoveredThrough = nextRevision - 1;
         readable = true;
         inSync = true;
         log.info("replayed the tenant from the journal in {} ms: log at seq {}, {} operation(s) applied"

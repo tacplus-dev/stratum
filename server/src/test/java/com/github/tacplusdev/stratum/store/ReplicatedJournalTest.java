@@ -1092,6 +1092,53 @@ class ReplicatedJournalTest {
         }
         settle();
         assertEverySnapshotIsEmptyFrom(sliceGone, certGone, " after a full restart");
+
+        // On every member, a caller disconnected before the delete must be told to relist even if the
+        // feed stays idle. The new snapshot's cursor must then be resumable, including on a peer.
+        for (Node n : live) {
+            StratumRecordMaps plane = plane(n);
+            var req = Query.WatchTenantSliceRecordChangesRequest.newBuilder().setTargetTenant(TENANT).build();
+            var stale = req.toBuilder().setFromRevision(created).build();
+            var error = assertThrows(ProtoException.class,
+                    () -> whenReadable(() -> plane.watchTenantSliceRecordChanges(null, stale)), "member " + n.id);
+            assertEquals(ProtoException.OUT_OF_RANGE, error.getCode(), "member " + n.id);
+            var snapshot = whenReadable(() -> plane.watchTenantSliceRecordChanges(null, req));
+            var resume = req.toBuilder().setFromRevision(snapshot.revision).build();
+            assertEquals(snapshot.revision,
+                    whenReadable(() -> plane.watchTenantSliceRecordChanges(null, resume)).revision);
+        }
+    }
+
+    @Test
+    @Timeout(300)
+    void aLostReplayFloorDoesNotLetTheNextSequencerReuseAColdSnapshotCursor() throws Exception {
+        List<Node> nodes = startAll();
+        write(settle().store, put(cert("a", 1)));
+        for (Node n : new ArrayList<>(live)) {
+            stop(n);
+        }
+        for (Node n : nodes) {
+            restart(n);
+        }
+        Node seq = settle();
+        Node peer = live.stream().filter(n -> n != seq).findFirst().orElseThrow();
+        long cursor = whenReadable(() -> peer.store.watchRevision(TYPE, 0, () -> 0));
+        assertTrue(cursor > 0);
+        // A sequencer can die after withdrawing the floor and before publishing its replacement.
+        seq.hz.getMap(RecordStore.META_MAP).remove(RecordStore.WATCH_FLOOR);
+        assertEquals(ProtoException.UNAVAILABLE, assertThrows(ProtoException.class,
+                () -> peer.store.watchRevision(TYPE, cursor, () -> 0)).getCode());
+        stop(seq);
+        long gone = write(settle().store, delete("a"));
+        assertTrue(gone > cursor, "the next write must not reuse the old snapshot cursor");
+        waitFor(() -> peer.store.feed().lastRevision(TYPE) >= gone);
+        assertEquals(gone, peer.store.watchRevision(TYPE, cursor, () -> 0));
+        var changes = peer.store.feed().watch(TYPE, null, peer.store.feed().generation(), cursor);
+        try {
+            assertEquals(gone, changes.next().revision);
+        } finally {
+            ((AutoCloseable) changes).close();
+        }
     }
 
     private void assertEverySnapshotIsEmptyFrom(long sliceGone, long certGone, String when) throws Exception {
