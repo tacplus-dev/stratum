@@ -190,4 +190,43 @@ class ChangeFeedTest {
                 assertThrows(StatusRuntimeException.class, () -> feed.watch(TYPE, null).next()).getStatus().getCode(),
                 "a new watch with history to cut ends too");
     }
+
+    /**
+     * The generated watch asks {@link ChangeFeed#deliverable} right before each delivery from its buffer
+     * (stratum#89, tacplus#1303): a change buffered before its row expired is rejected once it has.
+     */
+    @Test
+    @Timeout(10)
+    void aBufferedChangeStopsBeingDeliverableWhenItsRowExpires() {
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        ChangeFeed feed = new ChangeFeed(() -> {
+            if (now.get() < 0) {
+                throw new IllegalStateException("invalid clock");
+            }
+            return now.get();
+        }, ChangeFeedTest::neverHeld);
+        feed.deliver(flagged(1, 1500));
+        feed.deliver(add(2));
+        assertTrue(feed.deliverable(TYPE, 1), "before its deadline");
+        assertTrue(feed.deliverable(TYPE, 2), "no deadline");
+        now.set(1499);
+        assertTrue(feed.deliverable(TYPE, 1));
+        now.set(1500);
+        assertTrue(!feed.deliverable(TYPE, 1), "at its deadline: never handed on");
+        assertTrue(feed.deliverable(TYPE, 2), "a change that cannot expire still is");
+        now.set(-1);
+        assertTrue(!feed.deliverable(TYPE, 1), "a clock that cannot tell rejects it");
+        assertTrue(feed.deliverable(TYPE, 2), "and asks no clock for a change that cannot expire");
+        assertTrue(feed.deliverable("other.Type", 1), "nothing of another type can expire");
+
+        // Left the history: rejected when it may have carried a deadline, handed on otherwise.
+        now.set(1000);
+        for (long r = 3; r <= ChangeFeed.HISTORY + 2; r++) {
+            feed.deliver(add(r));
+        }
+        assertTrue(!feed.deliverable(TYPE, 1), "an evicted change that can expire is never handed on");
+        feed.deliver(add(ChangeFeed.HISTORY + 3));
+        assertTrue(feed.deliverable(TYPE, 2), "an evicted change past the cut-through carried no deadline");
+        assertTrue(feed.deliverable(TYPE, ChangeFeed.HISTORY + 3));
+    }
 }

@@ -17,7 +17,8 @@ import java.util.List;
  *       which the generated query plane scans.</li>
  *   <li>{@code StratumRecordTypes} — the store's {@code RecordTypes}: each type's
  *       name, durability ({@code (spec.record).durability}), key and namespace
- *       accessors, and the decoding of a write surface {@code RecordOp} into a
+ *       accessors, its soft-deletion flag and grace ({@code residency.deleted_max_age_seconds}),
+ *       and the decoding of a write surface {@code RecordOp} into a
  *       {@code WriteOp}.</li>
  * </ul>
  */
@@ -113,13 +114,23 @@ public final class RecordStoreGenerator {
                 throw new IOException(r.fullName() + " declares (spec.record) but no (spec.store_namespace)"
                         + " field; the store cannot hold a row to a tenant it cannot read off the row");
             }
+            // A soft deletion expires on the store's journalled clock, from a stamp the journal
+            // keeps, so a row the journal never holds cannot expire (RecordType refuses it).
+            if (!r.deletedFlagField.isEmpty() && "DURABILITY_MEMORY".equals(r.durability)) {
+                throw new IOException(r.fullName() + " declares (spec.deleted_flag) at DURABILITY_MEMORY; its"
+                        + " soft deletions cannot expire after residency.deleted_max_age_seconds, because the"
+                        + " store's journal never holds its rows or their deletion stamps");
+            }
             String cast = "((" + fqn(r) + ") m)";
             w.println("    /** " + r.fullName() + ", acked at " + r.durability + ". */");
             w.println("    public static final RecordType " + constant(r) + " = new RecordType(");
             w.println("            \"" + r.fullName() + "\", Durability." + r.durability + ", " + fqn(r) + ".parser(),");
             w.println("            m -> " + keyOf(r, cast + ".get" + pascal(r.recordKey) + "()") + ",");
+            // A flagged row expires, and is purged, residency.deleted_max_age_seconds after its
+            // soft deletion's stamp (stratum#89).
             String deleted = r.deletedFlagField.isEmpty() ? ""
-                    : ", m -> " + cast + ".get" + pascal(r.deletedFlagField) + "()";
+                    : ", m -> " + cast + ".get" + pascal(r.deletedFlagField) + "(),\n"
+                            + "            java.time.Duration.ofSeconds(" + r.deletedMaxAgeSeconds + "L)";
             w.println("            m -> " + namespaceOf(r, cast) + deleted + ");");
             w.println();
         }

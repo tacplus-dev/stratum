@@ -108,6 +108,15 @@ public final class RecordDiscovery {
         public final boolean s2sOnly;
         /** The store declares a client writer for this record, retiring its peer mutations. */
         public final boolean clientWrites;
+        /**
+         * (spec.record).residency.deleted_max_age_seconds: how long a row flagged by
+         * {@link #deletedFlagField} survives its soft deletion before it expires and is
+         * purged. Always a value: {@value RecordDiscovery#DEFAULT_DELETED_MAX_AGE_SECONDS}
+         * when the record declares none or 0, tacplus's default
+         * (parser.DefaultResidencyDeletedMaxAgeSeconds). Inert for a record with no
+         * marker, which has no soft deletion to measure.
+         */
+        public final long deletedMaxAgeSeconds;
 
         public RecordDecl(String protoPackage, String typeName, String protoRelPath,
                           String recordKey, String keyProtoType, List<QueryField> queryFields,
@@ -116,14 +125,15 @@ public final class RecordDiscovery {
                           String javaPackage, String outerClassName) {
             this(protoPackage, typeName, protoRelPath, recordKey, keyProtoType, queryFields, mutability,
                     storeNamespaceField, deletedFlagField, isPrivate, durability, javaPackage, outerClassName,
-                    false, false);
+                    false, false, DEFAULT_DELETED_MAX_AGE_SECONDS);
         }
 
         RecordDecl(String protoPackage, String typeName, String protoRelPath,
                    String recordKey, String keyProtoType, List<QueryField> queryFields,
                    String mutability, String storeNamespaceField, String deletedFlagField,
                    boolean isPrivate, String durability,
-                   String javaPackage, String outerClassName, boolean s2sOnly, boolean clientWrites) {
+                   String javaPackage, String outerClassName, boolean s2sOnly, boolean clientWrites,
+                   long deletedMaxAgeSeconds) {
             this.protoPackage = protoPackage;
             this.typeName = typeName;
             this.protoRelPath = protoRelPath;
@@ -139,6 +149,7 @@ public final class RecordDiscovery {
             this.outerClassName = outerClassName;
             this.s2sOnly = s2sOnly;
             this.clientWrites = clientWrites;
+            this.deletedMaxAgeSeconds = deletedMaxAgeSeconds;
         }
 
         /** True when the record type is written once and never updated or deleted. */
@@ -176,6 +187,12 @@ public final class RecordDiscovery {
     /** The durability tacplus gives a record that declares none (spec.Durability). */
     public static final String DEFAULT_DURABILITY = "DURABILITY_LOCAL";
 
+    /**
+     * The deleted_max_age_seconds tacplus gives a record that declares none or 0
+     * (parser.DefaultResidencyDeletedMaxAgeSeconds): thirty days.
+     */
+    public static final long DEFAULT_DELETED_MAX_AGE_SECONDS = 2592000;
+
     /** The mutability preset that makes a record type write-once. */
     public static final String MUTABILITY_APPEND_ONLY = "MUTABILITY_APPEND_ONLY";
 
@@ -202,6 +219,17 @@ public final class RecordDiscovery {
     // The durability clause, e.g.  durability: DURABILITY_REMOTE
     private static final Pattern DURABILITY = Pattern.compile(
             "(?<!\\w)durability:\\s*(DURABILITY_\\w+)");
+    // The purge clock inside the residency clause, e.g.
+    //   residency: {idle_seconds: 3600 deleted_max_age_seconds: 2592000}
+    // Matched only against optionBlock's brace-balanced text, as one plain decimal
+    // value (tacplus refuses a negative one, VAL-2; a leading 0 is octal in text
+    // format, so it is no plain decimal either). The name alone is matched too,
+    // so a spelling the value pattern misses is refused rather than defaulted: a
+    // purge cannot be undone.
+    private static final Pattern DELETED_MAX_AGE_SECONDS = Pattern.compile(
+            "(?<!\\w)deleted_max_age_seconds\\s*:\\s*(0|[1-9]\\d*)(?![\\w.])");
+    private static final Pattern DELETED_MAX_AGE_SECONDS_NAME = Pattern.compile(
+            "(?<!\\w)deleted_max_age_seconds(?!\\w)");
     // Whether the record option declares an s2s_read grant at all. Presence, not
     // content, is what gates the key criterion below — this mirrors tacplus's own
     // gate (record_map.go's declaresRead).
@@ -326,7 +354,8 @@ public final class RecordDiscovery {
         String relPath = baseDir.relativize(proto).toString();
         return new RecordDecl(protoPackage, TENANT_SLICE_RECORD_NAME, relPath,
                 TENANT_SLICE_RECORD_KEY, "int32", List.of(), "", "", "", false,
-                DEFAULT_DURABILITY, javaPackage, outerClassName, true, clientWrites);
+                DEFAULT_DURABILITY, javaPackage, outerClassName, true, clientWrites,
+                DEFAULT_DELETED_MAX_AGE_SECONDS);
     }
 
     /**
@@ -349,7 +378,8 @@ public final class RecordDiscovery {
         return b.toString();
     }
 
-    private static void scanProto(Path proto, Path baseDir, List<String> lines, List<RecordDecl> result) {
+    private static void scanProto(Path proto, Path baseDir, List<String> lines, List<RecordDecl> result)
+            throws IOException {
         String relPath = baseDir.relativize(proto).toString();
 
         String protoPackage = "";
@@ -409,7 +439,8 @@ public final class RecordDiscovery {
                     recordKey, keyType(recordKey, body), queryFields,
                     parseMutability(recordOption), parseStoreNamespaceField(body),
                     parseDeletedFlagField(body), parsePrivate(recordOption),
-                    parseDurability(recordOption), javaPackage, outerClassName));
+                    parseDurability(recordOption), javaPackage, outerClassName, false, false,
+                    parseDeletedMaxAgeSeconds(protoPackage + "." + name, recordOption)));
         }
     }
 
@@ -445,6 +476,41 @@ public final class RecordDiscovery {
             return DEFAULT_DURABILITY;
         }
         return m.group(1);
+    }
+
+    /**
+     * The record's residency.deleted_max_age_seconds,
+     * {@link #DEFAULT_DELETED_MAX_AGE_SECONDS} when it declares none or 0, which
+     * spec.proto defines as the platform default, never "never". Refused when the
+     * literal names it more than once or not as one plain decimal value, or when it
+     * is too large to be milliseconds: defaulting a grace that was declared would
+     * purge rows at the wrong time, for good.
+     */
+    static long parseDeletedMaxAgeSeconds(String fullName, String recordOption) throws IOException {
+        Matcher name = DELETED_MAX_AGE_SECONDS_NAME.matcher(recordOption);
+        int named = 0;
+        while (name.find()) {
+            named++;
+        }
+        if (named == 0) {
+            return DEFAULT_DELETED_MAX_AGE_SECONDS;
+        }
+        Matcher m = DELETED_MAX_AGE_SECONDS.matcher(recordOption);
+        if (named > 1 || !m.find()) {
+            throw new IOException(fullName + ": (spec.record).residency.deleted_max_age_seconds is not one plain"
+                    + " decimal value this build can read, and a grace that was declared is never defaulted");
+        }
+        long seconds;
+        try {
+            seconds = Long.parseLong(m.group(1));
+        } catch (NumberFormatException tooLarge) {
+            seconds = Long.MAX_VALUE;
+        }
+        if (seconds > Long.MAX_VALUE / 1000) {
+            throw new IOException(fullName + ": (spec.record).residency.deleted_max_age_seconds " + m.group(1)
+                    + " is too large to be measured in milliseconds");
+        }
+        return seconds == 0 ? DEFAULT_DELETED_MAX_AGE_SECONDS : seconds;
     }
 
     /**

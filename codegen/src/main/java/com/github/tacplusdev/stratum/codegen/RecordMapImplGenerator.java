@@ -649,7 +649,10 @@ public final class RecordMapImplGenerator {
         // once per scope, and replays the feed's recent history first. The scope
         // carries the feed's generation, read before the snapshot: a snapshot
         // older than the feed's last end never shares a newer drain, and its own
-        // drain's subscription ends at once.
+        // drain's subscription ends at once. The watch runtime asks the feed
+        // again right before it hands each change to a watcher, replays from
+        // its buffer included, and relists a watcher instead of delivering a
+        // soft deletion past its deadline (stratum#89, tacplus#1303).
         w.println();
         w.println("    @Override");
         w.println("    public " + COLLECTION_RUNTIME + ".WatchSource<" + fqn + ", " + msgs + "." + t + "WatchChange> "
@@ -696,7 +699,8 @@ public final class RecordMapImplGenerator {
         w.println("                        throw new IllegalStateException(\"committed " + e.fullName()
                 + " does not parse\", ex);");
         w.println("                    }");
-        w.println("                }));");
+        w.println("                }), null, null,");
+        w.println("                c -> store.feed().deliverable(\"" + e.fullName() + "\", c.getRevision()));");
         w.println("    }");
     }
 

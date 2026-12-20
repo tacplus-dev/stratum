@@ -41,12 +41,14 @@ public final class RecordType {
         this(fullName, durability, parser, keyOf, namespaceOf, deleted, null);
     }
 
-    // Only an explicitly supplied retention interval enables expiry. Get, List, every
-    // write and the store's change feed honour it, and the sequencer purges a row past
-    // it (RecordStore.purgeExpired), but the generated watch runtime does not check its
-    // buffer again (tacplus#1303, docs/DURABILITY.md), so the generated types must not
-    // pass one yet.
-    RecordType(String fullName, Durability durability, Parser<? extends Message> parser,
+    /**
+     * A type whose soft deletions expire {@code deletionGrace} after their stamp (null: never). Get, List,
+     * every write and the store's change feed honour it, the generated watch asks the feed again right
+     * before each delivery ({@link ChangeFeed#deliverable}), and the sequencer purges a row past it
+     * ({@link RecordStore#purgeExpired}). The generated types pass each flagged type's
+     * {@code residency.deleted_max_age_seconds} (stratum#89).
+     */
+    public RecordType(String fullName, Durability durability, Parser<? extends Message> parser,
                Function<Message, RedoKey> keyOf, Function<Message, String> namespaceOf,
                Predicate<Message> deleted, Duration deletionGrace) {
         this.deletionGraceMs = deletionGrace == null ? null : deletionGrace.toMillis();

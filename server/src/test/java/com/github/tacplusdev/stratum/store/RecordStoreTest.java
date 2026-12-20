@@ -1523,6 +1523,70 @@ class RecordStoreTest {
     }
 
     /**
+     * The generated watch runtime buffers a scope's changes and hands them on later: to a watcher that has not
+     * taken them yet, and, replayed, to one whose snapshot is older. Right before each delivery it asks the
+     * plane's {@code WatchSource.deliverable} (tacplus#1303), which asks the feed (stratum#89), and a rejected
+     * change relists that watcher instead. Driven here as the generated wrapper drives it: a {@code WatchHub}
+     * over the source's changes, and the source's deliverable before each send.
+     */
+    @Test
+    @Timeout(30)
+    void aWatchNeverDeliversASoftDeletionPastItsGraceFromItsBuffer(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path volume) throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var s = clocked(types, volume, now);
+        var registry = new java.util.HashMap<String, StratumRecordMaps.Handle>();
+        var plane = new StratumRecordMaps(() -> new StratumStores(s.hazelcast()), () -> s, () -> registry);
+        var req = Query.WatchLetsEncryptCertChangesRequest.newBuilder().setNamespace(NS).build();
+        var hub = new CollectionRuntime.WatchHub<Query.LetsEncryptCertWatchChange>(1024, 300);
+        List<Iterator<Query.LetsEncryptCertWatchChange>> opened = new ArrayList<>();
+        try {
+            var live = plane.watchLetsEncryptCertChanges(null, req);
+            // A snapshot taken before the soft deletion, whose watch joins the scope after it.
+            var older = plane.watchLetsEncryptCertChanges(null, req);
+            var liveChanges = hub.watch(live.scope, live.revision, live.changes, c -> c.getRevision());
+            opened.add(liveChanges);
+            long x = put(s, type, cert("x", 0));
+            long a = put(s, type, cert("a", 1));
+            var first = liveChanges.next();
+            assertEquals(x, first.getRevision());
+            var deletion = liveChanges.next();
+            assertEquals(a, deletion.getRevision());
+            assertTrue(live.deliverable.test(first));
+            assertTrue(live.deliverable.test(deletion), "within its grace a soft deletion is delivered");
+
+            now.set(1500);
+            assertFalse(live.deliverable.test(deletion),
+                    "live: taken from the feed before its deadline, never handed on at or after it");
+            assertTrue(live.deliverable.test(first), "a change that cannot expire is still delivered");
+            var replayed = hub.watch(older.scope, older.revision, older.changes, c -> c.getRevision());
+            opened.add(replayed);
+            var replayedFirst = replayed.next();
+            assertEquals(x, replayedFirst.getRevision());
+            assertTrue(older.deliverable.test(replayedFirst));
+            var replayedDeletion = replayed.next();
+            assertEquals(a, replayedDeletion.getRevision());
+            assertFalse(older.deliverable.test(replayedDeletion), "replay: the buffer's copy is never handed on");
+            assertEquals(ProtoException.OUT_OF_RANGE, code(() -> plane.watchLetsEncryptCertChanges(null,
+                    req.toBuilder().setFromRevision(x).build())), "resume: across it, the watcher relists");
+
+            // The purge removes it for good, and a relist does not hold it.
+            assertEquals(1, s.purgeExpired());
+            assertEquals(ProtoException.NOT_FOUND, code(() -> plane.getLetsEncryptCert(null,
+                    Query.GetLetsEncryptCertRequest.newBuilder().setCertSetId("a").setNamespace(NS).build())));
+            List<LetsEncryptCert> relisted = new ArrayList<>();
+            plane.watchLetsEncryptCertChanges(null, req).snapshot.forEachRemaining(relisted::add);
+            assertEquals(List.of(cert("x", 0)), relisted);
+        } finally {
+            for (Iterator<Query.LetsEncryptCertWatchChange> it : opened) {
+                ((AutoCloseable) it).close();
+            }
+        }
+    }
+
+    /**
      * Whether {@code t} is parked (waiting or blocked) with a {@link RecordStore} frame on its stack. Matched
      * by class, not by method name, so renaming a method cannot turn a race test into a timeout. It matches
      * any wait in the store, so each caller says why its reader has only the one wait there: in these tests

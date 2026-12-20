@@ -249,11 +249,18 @@ write per member.
   answered `OUT_OF_RANGE` (`RecordStore.watchRevision`), and re-watches from 0.
 - A watch is held to the caller's namespace; a fleet-wide (`/system`) caller sees every namespace.
 
-## Soft-deletion expiry and purge (built, not enabled)
+## Soft-deletion expiry and purge
 
 stratum#89, decision D5 (a hidden row never comes back). The sequencer stamps deletions over any journal
-(the replicated journal in production; the in-memory test log stamps nothing), and no generated record type
-passes a grace yet, so nothing expires or is purged in a deployment today.
+(the replicated journal in production; the in-memory test log stamps nothing). Each generated record type
+with a `(spec.deleted_flag)` field passes its `(spec.record).residency.deleted_max_age_seconds` as its
+grace (0 or unset: tacplus's default, 2592000 s, thirty days), so its soft deletions expire and are purged.
+A type with no flag has no soft deletion and passes none, and code generation refuses a flagged type at
+`DURABILITY_MEMORY`, whose rows and stamps the journal never holds. No record type in this repository's
+generation declares the flag today, so nothing expires here yet. A type that gains one expires from then
+on: a deletion stamped longer ago than its grace is hidden at once and purged by the next sweep (a fresh
+3.0 deployment has none, D8). A grace that the record declares but code generation cannot read as one plain
+decimal value, or one too large to be milliseconds, is refused, never defaulted.
 
 - **The stamp.** The first flagged write of a row records the store's time in `RedoChange.deleted_at_ms`.
   It is journalled with the row, kept with it in memory in `stratum.deleted-at`, folded into every reign's
@@ -361,6 +368,17 @@ passes a grace yet, so nothing expires or is purged in a deployment today.
   oldest change it buffers. A live watch normally takes a change as it is committed, so the feed's check
   mostly catches changes taken late, as after a replay. A replayed delete of a soft-deleted row resets
   every watch, and every reign resets every watch anyway.
+  The generated watch runtime (`CollectionRuntime`) buffers each scope's changes and hands them on later,
+  to a watcher that has not taken them yet and, replayed, to one that joins the scope. Right before it hands
+  a change to a watcher's transport it asks the plane's `WatchSource.deliverable` (tacplus#1303), which
+  asks the feed (`ChangeFeed.deliverable`): a change whose deadline the store's time has reached, or one
+  the store's clock cannot place, is not sent, and that watcher gets the relist signal (OUT_OF_RANGE)
+  instead. A change that has left the feed's history is rejected when it may have carried a deadline (it
+  is at or below the type's cut-through) and sent otherwise. The check does not wait for the journal's
+  floor: rejecting reveals nothing, and the relist's snapshot hides the row only as every read does. The
+  guarantee ends at that hand-off: a frame the transport has already taken is not recalled. A snapshot
+  item is not checked again: a row read live into a watch's snapshot is sent even if it expires before a
+  slow watcher takes it.
   These relists are conservative and per type (a soft deletion in one namespace relists every namespace's
   resumes). When the feed ends a subscription, the generated runtime closes that scope's stream: every
   client on that scope sees a clean end of stream, not the reason, and must watch again on its own. A watcher that received a soft deletion before its
@@ -391,12 +409,9 @@ passes a grace yet, so nothing expires or is purged in a deployment today.
   acked fails the sweep (logged); the store replays, which decides it, and the next sweep goes on. Each purge
   costs one append and fsync on W members and ends the watches of its type that see its namespace; nothing
   batches them, so rows that expire together relist a watcher up to once per row.
-- **Not yet:**
-  - The generated watch runtime (`CollectionRuntime.Ring`) buffers changes and hands them to lagging and
-    resuming watchers without checking them again. A change already in that buffer when its row expires can
-    still be delivered. Closing that needs a tacplus change in every language: a validity check right before
-    each delivery, and a relist signal: tacplus-dev/tacplus#1303.
-  - Expiry and purge are enabled only together with the runtime check above.
+- **The grace is measured from the stamp**, the start of the row's current soft deletion. spec.proto
+  still describes `deleted_max_age_seconds` as measured from the delete write's `(spec.store_epoch)`, the
+  row's last write; aligning that text is a tacplus change.
 
 ## Tenant deletion
 
@@ -405,10 +420,8 @@ with its namespace, and every member's claim (and the disk behind it) must be de
 
 ## Known gaps (stratum#87)
 
-- **No generated type passes a grace yet.** Expiry and purge (above) take a type's grace from its
-  `RecordType`, and the generated types pass none until the watch runtime checks its buffer
-  (tacplus-dev/tacplus#1303), so a row with `(spec.deleted_flag)` set stays in memory, and in the journal's
-  baselines, until someone deletes it. Queries still exclude flagged rows unless `include_deleted` is set.
+- **A watch snapshot's rows are not checked again before they are sent** (above): the per-delivery check
+  covers changes only.
 - **MEMORY writes are per cluster lifetime.** They are not in the log, so a full restart loses them by
   definition.
 - **Point-in-time restore** is done by editing the journals by hand.

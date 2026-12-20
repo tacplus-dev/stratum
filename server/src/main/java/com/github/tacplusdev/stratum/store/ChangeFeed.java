@@ -247,6 +247,40 @@ public final class ChangeFeed {
     }
 
     /**
+     * Whether the change of {@code type} at {@code revision}, taken from this feed and buffered since, may still
+     * be handed to a watcher: the generated watch asks right before each delivery, replays from its buffer
+     * included, and a change this rejects ends that watcher's stream with the relist signal. False once the
+     * store's time has reached its deadline, or when the store's clock cannot tell. A change that has left the
+     * history is rejected when it may have carried a deadline (its revision is at or below the type's
+     * cut-through, which every overflow, reset and cut of such a change moves), and handed on otherwise.
+     *
+     * <p>It does not wait for the journal's floor ({@code hold}): rejecting reveals nothing, and the relist's
+     * snapshot hides the row only as every read does, once the floor holds (D5).
+     */
+    public synchronized boolean deliverable(String type, long revision) {
+        Deque<Change> h = history.get(type);
+        if (h != null && !h.isEmpty() && revision >= h.peekFirst().revision) {
+            for (Iterator<Change> it = h.descendingIterator(); it.hasNext(); ) {
+                Change c = it.next();
+                if (c.revision < revision) {
+                    break;
+                }
+                if (c.revision == revision) {
+                    if (c.deadlineMs == 0) {
+                        return true;
+                    }
+                    try {
+                        return clock.getAsLong() < c.deadlineMs;
+                    } catch (RuntimeException invalidClock) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return revision > cutThrough.getOrDefault(type, 0L);
+    }
+
+    /**
      * A change leaves the history unhanded-on for good (an overflow, {@link #endAll}). One whose row
      * can expire is then treated as expired, so a resume from before it relists. Called holding this.
      */
