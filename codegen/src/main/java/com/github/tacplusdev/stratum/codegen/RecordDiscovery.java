@@ -230,6 +230,7 @@ public final class RecordDiscovery {
             "(?<!\\w)deleted_max_age_seconds\\s*:\\s*(0|[1-9]\\d*)(?![\\w.])");
     private static final Pattern DELETED_MAX_AGE_SECONDS_NAME = Pattern.compile(
             "(?<!\\w)deleted_max_age_seconds(?!\\w)");
+    private static final Pattern BLOCK_COMMENT = Pattern.compile("/\\*.*?\\*/", Pattern.DOTALL);
     // Whether the record option declares an s2s_read grant at all. Presence, not
     // content, is what gates the key criterion below — this mirrors tacplus's own
     // gate (record_map.go's declaresRead).
@@ -487,6 +488,15 @@ public final class RecordDiscovery {
      * purge rows at the wrong time, for good.
      */
     static long parseDeletedMaxAgeSeconds(String fullName, String recordOption) throws IOException {
+        // Line comments are gone already (stripLineComments); a block comment inside the literal declares
+        // nothing either, so a commented-out grace is never read as the declared one. A comment fragment
+        // left over means the two passes disagree (a "//" inside a block comment cut it short), so what the
+        // literal declares cannot be told, and generation is refused.
+        recordOption = BLOCK_COMMENT.matcher(recordOption).replaceAll(" ");
+        if (recordOption.contains("/*") || recordOption.contains("*/")) {
+            throw new IOException(fullName + ": (spec.record) has a block comment this build cannot read around,"
+                    + " so it cannot tell which residency.deleted_max_age_seconds is declared");
+        }
         Matcher name = DELETED_MAX_AGE_SECONDS_NAME.matcher(recordOption);
         int named = 0;
         while (name.find()) {

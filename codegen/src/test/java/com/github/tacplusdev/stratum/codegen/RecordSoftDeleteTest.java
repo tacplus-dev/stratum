@@ -319,6 +319,7 @@ class RecordSoftDeleteTest {
                 "residency: {deleted_max_age_seconds: 0x15180}",
                 "residency: {deleted_max_age_seconds: 1.5}",
                 "residency: {deleted_max_age_seconds: 010}",
+                "residency: {deleted_max_age_seconds: -1}",
                 "residency: {deleted_max_age_seconds: 3600 deleted_max_age_seconds: 60}",
                 "residency: {deleted_max_age_seconds: 9223372036854776}",
                 "residency: {deleted_max_age_seconds: 99999999999999999999}")) {
@@ -329,6 +330,28 @@ class RecordSoftDeleteTest {
         assertEquals(9223372036854775L, discover(dir.resolve("largest"),
                 withResidency("residency: {deleted_max_age_seconds: 9223372036854775}")).deletedMaxAgeSeconds,
                 "the largest grace that is still milliseconds");
+    }
+
+    /** A grace commented out inside the literal declares nothing, so it is never read as the declared one. */
+    @Test
+    void aCommentInsideTheLiteralDeclaresNoGrace(@TempDir Path dir) throws IOException {
+        assertEquals(2592000, discover(dir.resolve("line"), withResidency(
+                "residency: {idle_seconds: 60 // deleted_max_age_seconds: 60\n}")).deletedMaxAgeSeconds,
+                "a line comment: the platform default");
+        assertEquals(2592000, discover(dir.resolve("block"), withResidency(
+                "residency: {idle_seconds: 60 /* deleted_max_age_seconds: 60 */}")).deletedMaxAgeSeconds,
+                "a block comment: the platform default");
+        assertEquals(3600, discover(dir.resolve("both"), withResidency(
+                "residency: {/* deleted_max_age_seconds: 60\n */ deleted_max_age_seconds: 3600}")).deletedMaxAgeSeconds,
+                "the declared grace, not the commented-out one");
+        // A "//" inside a block comment: the line pass cuts the comment short and would hide the real grace.
+        for (var residency : List.of(
+                "residency: {/* x // */ deleted_max_age_seconds: 7776000}\n",
+                "residency: {/* x\n // y */ deleted_max_age_seconds: 7776000}\n")) {
+            Path tree = Files.createTempDirectory(dir, "cut");
+            var refused = assertThrows(IOException.class, () -> discover(tree, withResidency(residency)), residency);
+            assertTrue(refused.getMessage().contains("demo.DemoEvent"), refused.getMessage());
+        }
     }
 
     @Test
@@ -365,8 +388,10 @@ class RecordSoftDeleteTest {
     void everyChangeWatchAsksTheFeedRightBeforeEachDelivery(@TempDir Path dir) throws IOException {
         for (var body : List.of(MARKED_BODY, UNMARKED_BODY)) {
             String watch = bodyOf(generate(Files.createTempDirectory(dir, "type"), body), "watchDemoEventChanges");
+            // The store passes no check for a type with no grace (RecordStore.deliverable).
             assertTrue(watch.contains("                }), null, null,\n"
-                    + "                c -> store.feed().deliverable(\"demo.DemoEvent\", c.getRevision()));"), watch);
+                    + "                store.deliverable(\"demo.DemoEvent\", Demoquery.DemoEventWatchChange::getRevision));"),
+                    watch);
         }
     }
 

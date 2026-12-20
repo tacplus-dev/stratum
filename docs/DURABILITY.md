@@ -262,10 +262,14 @@ on: a deletion stamped longer ago than its grace is hidden at once and purged by
 3.0 deployment has none, D8). A grace that the record declares but code generation cannot read as one plain
 decimal value, or one too large to be milliseconds, is refused, never defaulted.
 
-- **The stamp.** The first flagged write of a row records the store's time in `RedoChange.deleted_at_ms`.
+- **The stamp.** Every flagged write of a row records the store's time in `RedoChange.deleted_at_ms`, so the
+  stamp is the row's last write, the delete write's `(spec.store_epoch)` that spec.proto measures
+  `deleted_max_age_seconds` from: a row written again while deleted keeps its full grace from that write.
   It is journalled with the row, kept with it in memory in `stratum.deleted-at`, folded into every reign's
   baseline and restored by every reign. A row's deadline is that stamp plus its type's grace. A row with no
-  stamp (written before stamping existed) never expires.
+  stamp (written before stamping existed) never expires until it is written again while flagged. A row
+  rewritten while deleted before every flagged write stamped (stratum#89's first cut) keeps its first
+  write's stamp until its next write; no generated type declared the flag then.
 - **The store's time** is `max(floor, now)`, with a forward jump of `now` bounded (below), and reading it
   raises the floor. The journal holds the floor as a `stratum/clock-floor` entry. It rides on every local
   append when the time has advanced, and before any answer that hides a row it is appended alone unless the
@@ -371,10 +375,12 @@ decimal value, or one too large to be milliseconds, is refused, never defaulted.
   The generated watch runtime (`CollectionRuntime`) buffers each scope's changes and hands them on later,
   to a watcher that has not taken them yet and, replayed, to one that joins the scope. Right before it hands
   a change to a watcher's transport it asks the plane's `WatchSource.deliverable` (tacplus#1303), which
-  asks the feed (`ChangeFeed.deliverable`): a change whose deadline the store's time has reached, or one
-  the store's clock cannot place, is not sent, and that watcher gets the relist signal (OUT_OF_RANGE)
-  instead. A change that has left the feed's history is rejected when it may have carried a deadline (it
-  is at or below the type's cut-through) and sent otherwise. The check does not wait for the journal's
+  asks the feed (`ChangeFeed.deliverable`): a change at or before any change of its type whose deadline the
+  store's time has reached, or when the store's clock cannot place one, is not sent, and that watcher gets
+  the relist signal (OUT_OF_RANGE) instead. So a row's earlier live write, buffered before its deletion
+  expired, is not sent either. A change at or below the type's cut-through is rejected too, since every
+  overflow, reset and cut of a change that may carry a deadline moves it. A type with no grace passes no
+  check (`RecordStore.deliverable`), since none of its changes carries a deadline. The check does not wait for the journal's
   floor: rejecting reveals nothing, and the relist's snapshot hides the row only as every read does. The
   guarantee ends at that hand-off: a frame the transport has already taken is not recalled. A snapshot
   item is not checked again: a row read live into a watch's snapshot is sent even if it expires before a
@@ -387,7 +393,7 @@ decimal value, or one too large to be milliseconds, is refused, never defaulted.
 - **Purge.** Once a minute each member's `stratum-purge` thread (`StratumHandler`, off the keeper, so a long
   sweep never delays a readiness report) runs `RecordStore.purgeExpired`, which does nothing unless the member
   is the sequencer and in sync. It reads only stamped rows (`stratum.deleted-at`). A soft deletion whose
-  deadline (its stamp, the store's time at the row's first flagged write, plus its type's grace) the store's
+  deadline (its stamp, the store's time at the row's last flagged write, plus its type's grace) the store's
   time has reached is removed for good, so the rule that purges a row is the one that hides it, never the
   wall clock (D5). A purge hides its row like any hiding answer, so before any purge the sweep holds the
   journal's floor at its latest deadline and publishes it to `stratum.meta` (`holdUpTo`); if it cannot, the
@@ -409,9 +415,10 @@ decimal value, or one too large to be milliseconds, is refused, never defaulted.
   acked fails the sweep (logged); the store replays, which decides it, and the next sweep goes on. Each purge
   costs one append and fsync on W members and ends the watches of its type that see its namespace; nothing
   batches them, so rows that expire together relist a watcher up to once per row.
-- **The grace is measured from the stamp**, the start of the row's current soft deletion. spec.proto
-  still describes `deleted_max_age_seconds` as measured from the delete write's `(spec.store_epoch)`, the
-  row's last write; aligning that text is a tacplus change.
+- **The grace is measured from the stamp**, the row's last flagged write, as spec.proto defines
+  `deleted_max_age_seconds` (from the delete write's `(spec.store_epoch)`). The largest grace code generation
+  accepts still fits in milliseconds; a deadline past the long range saturates at `Long.MAX_VALUE`, which
+  no store time reaches, so such a row never expires.
 
 ## Tenant deletion
 

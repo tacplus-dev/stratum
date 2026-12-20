@@ -25,6 +25,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import java.util.function.ToLongFunction;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -325,6 +326,23 @@ public final class RecordStore {
     public RecordTypes types() { return types; }
 
     public ChangeFeed feed() { return feed; }
+
+    /**
+     * The generated watch's per-delivery check for {@code type} ({@link ChangeFeed#deliverable}, asked right before
+     * each delivery, tacplus#1303), or null for a type with no deletion grace, which needs none: no change of it
+     * ever carries a deadline. {@code revisionOf} reads a buffered change's revision. A type this store does not
+     * hold is refused, never left unchecked.
+     */
+    public <C> Predicate<C> deliverable(String type, ToLongFunction<C> revisionOf) {
+        RecordType t = types.byName(type);
+        if (t == null) {
+            throw new IllegalArgumentException("this store holds no record type " + type);
+        }
+        if (!t.hasDeletionGrace()) {
+            return null;
+        }
+        return c -> feed.deliverable(type, revisionOf.applyAsLong(c));
+    }
 
     /** Whether this member is the one that writes the journal. */
     public boolean isSequencer() {
@@ -960,7 +978,7 @@ public final class RecordStore {
      * Purges every soft deletion past its type's grace (stratum#89): removes the row for good, through the write
      * path, so the purge is one journal line acked by W members like any write, applied to the maps only then,
      * and kept by every later replay and every reign's baseline. The grace runs from the deletion's stamp (the
-     * store's time at the row's first flagged write), and a row is purged only once the store's time (D5) has
+     * store's time at the row's last flagged write), and a row is purged only once the store's time (D5) has
      * reached its deadline: the same rule that hides it, never the wall clock.
      *
      * <p>Only stamped rows are read (every soft deletion has a stamp, {@value #DELETED_AT_MAP}). A purge hides
@@ -1119,10 +1137,11 @@ public final class RecordStore {
                 }
                 if (localJournal && op.type.durability() != Durability.DURABILITY_MEMORY
                             && op.item != null && op.type.isDeleted(op.item)) {
-                    // Neither a caller's updated_at nor a retried flagged PUT can extend
-                    // retention. applyHere refuses an entry named twice, so `row` is this
-                    // entry's row as it was before the whole Apply.
-                    deletedAt[i] = row != null && op.type.isDeleted(row.row) ? row.deletedAtMs : now;
+                    // Every flagged write stamps the store's time, never a caller's updated_at:
+                    // spec.proto measures deleted_max_age_seconds from the delete write's
+                    // (spec.store_epoch), the row's last write, so a row written again while
+                    // deleted keeps its full grace from that write.
+                    deletedAt[i] = now;
                 }
             }
             List<WriteOp> writing = expired == null ? ops : List.of();

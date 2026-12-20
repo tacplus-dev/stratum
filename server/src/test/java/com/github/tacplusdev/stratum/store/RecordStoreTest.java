@@ -30,10 +30,27 @@ import com.hazelcast.core.Hazelcast;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.map.IMap;
 
+import io.grpc.Context;
+import io.grpc.ManagedChannel;
+import io.grpc.Metadata;
+import io.grpc.Server;
+import io.grpc.ServerInterceptors;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import io.grpc.netty.shaded.io.grpc.netty.NegotiationType;
+import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+import io.grpc.stub.MetadataUtils;
+
 import com.github.tacplusdev.stratum.StratumRecordMaps;
 import com.github.tacplusdev.stratum.StratumRecordTypes;
 import com.github.tacplusdev.stratum.StratumStores;
 import com.github.tacplusdev.stratum.model.chassis.collection.CollectionRuntime;
+import com.github.tacplusdev.stratum.model.chassis.grpcserver.Authorizer;
+import com.github.tacplusdev.stratum.model.chassis.servicemanager.Auth;
+import com.github.tacplusdev.stratum.model.chassis.token.TokenWrapper;
+import com.github.tacplusdev.stratum.model.s2sm.internal.grpc.servers.vservices.query.RecordMap;
+import com.github.tacplusdev.stratum.model.types.vservices.query.RecordMapGrpc;
 import com.github.tacplusdev.stratum.model.chassis.servicemanager.Caller;
 import com.github.tacplusdev.stratum.hazelcast.MemberNetwork;
 import com.github.tacplusdev.stratum.hazelcast.StratumMapConfig;
@@ -269,7 +286,7 @@ class RecordStoreTest {
 
     @Test
     @Timeout(30)
-    void priorDeletionWithoutStampRemainsUnknownUntilRestored(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+    void priorDeletionWithoutStampRemainsUnknownUntilWrittenAgain(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
             throws Exception {
         var types = new StratumRecordTypes();
         var base = types.byName(TYPE);
@@ -291,7 +308,8 @@ class RecordStoreTest {
         assertEquals(0, s.get(TYPE, key, NS, "").deletedAtMs);
         var edit = WriteOp.put(flagged, cert("old", 1), flagged.durability());
         s.write(edit, "");
-        assertEquals(0, s.get(TYPE, key, NS, "").deletedAtMs, "an edit must not invent the first deletion time");
+        assertEquals(4000, s.get(TYPE, key, NS, "").deletedAtMs,
+                "the edit is the row's last write, which spec.proto measures the grace from");
         s.write(WriteOp.put(flagged, cert("old", 0), flagged.durability()), "");
         now.set(5000);
         s.write(edit, "");
@@ -321,17 +339,19 @@ class RecordStoreTest {
         assertEquals(1, s.nextSeq(), "invalid clock must not allocate a log sequence");
         now.set(1000);
         // The journal accepts the first flagged write but publishing the index
-        // fails. A retry must recover that first transition before stamping.
+        // fails. The retry is a later write: spec.proto measures the grace from the
+        // delete write's (spec.store_epoch), the row's last write, so it restamps.
         var blocker = java.nio.file.Files.createFile(volume.resolve("index"));
         assertEquals(ProtoException.UNAVAILABLE, code(() -> s.write(put, "")));
         java.nio.file.Files.delete(blocker);
         now.set(2000);
         s.write(put, "");
-        assertEquals(1000, s.get(TYPE, key, NS, "").deletedAtMs);
+        assertEquals(2000, s.get(TYPE, key, NS, "").deletedAtMs);
         assertTrue(rows(s).evict("a"));
-        s.write(put, "");
+        assertEquals(2000, s.get(TYPE, key, NS, "").deletedAtMs, "the stamp survives eviction");
+        now.set(2500);
         s.write(WriteOp.put(flagged, cert("a", 1), flagged.durability()), "");
-        assertEquals(1000, s.get(TYPE, key, NS, "").deletedAtMs);
+        assertEquals(2500, s.get(TYPE, key, NS, "").deletedAtMs, "a rewrite while deleted restamps");
         s.shutdown();
         members.get(0).shutdown();
 
@@ -340,9 +360,10 @@ class RecordStoreTest {
                 now::get, RecordStore.DEFAULT_CLOCK_MAX_FORWARD, RecordStore.DEFAULT_CLOCK_CATCH_UP_PERCENT);
         stores.add(next);
         next.catchUp();
-        assertEquals(1000, next.get(TYPE, key, NS, "").deletedAtMs);
+        assertEquals(2500, next.get(TYPE, key, NS, "").deletedAtMs, "the stamp survives a restart");
+        now.set(2700);
         next.write(put, "");
-        assertEquals(1000, next.get(TYPE, key, NS, "").deletedAtMs);
+        assertEquals(2700, next.get(TYPE, key, NS, "").deletedAtMs);
         next.write(WriteOp.put(flagged, cert("a", 0), flagged.durability()), "");
         assertEquals(0, next.get(TYPE, key, NS, "").deletedAtMs);
         now.set(3000);
@@ -366,6 +387,86 @@ class RecordStoreTest {
                 return WriteOp.put(type, decoded.item, decoded.durability);
             }
         };
+    }
+
+    /**
+     * spec.proto measures deleted_max_age_seconds from the delete write's (spec.store_epoch), the row's last
+     * write: a row written again while it is soft-deleted keeps its full grace from that write, through a
+     * restart, and is hidden and purged only then.
+     */
+    @Test
+    @Timeout(30)
+    void aRowWrittenAgainWhileDeletedExpiresFromItsLastWrite(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var s = clocked(types, volume, now);
+        var key = type.keyOf(cert("a", 1));
+        put(s, type, cert("a", 1));
+        now.set(1400);
+        put(s, type, cert("a", 2));
+        now.set(1500);
+        assertEquals(1400, s.get(TYPE, key, NS, "").deletedAtMs, "not hidden at its first flagged write's deadline");
+        assertEquals(0, s.purgeExpired(), "nor purged");
+        now.set(1899);
+        assertEquals(1400, s.get(TYPE, key, NS, "").deletedAtMs, "kept up to its last write's deadline");
+        restart();
+
+        // The restart starts at the journal's floor, below 1900; real time catches it up.
+        var next = clocked(types, volume, now);
+        assertEquals(1400, next.get(TYPE, key, NS, "").deletedAtMs, "the journal keeps the last write's stamp");
+        assertEquals(0, next.purgeExpired());
+        now.addAndGet(1000);
+        assertEquals(ProtoException.NOT_FOUND, code(() -> next.get(TYPE, key, NS, "")));
+        assertEquals(1, next.purgeExpired());
+    }
+
+    /**
+     * The largest grace code generation accepts (RecordDiscovery: 9223372036854775 s, the most that is still
+     * milliseconds) puts a deletion's deadline past the long range for any real stamp. The store saturates it at
+     * Long.MAX_VALUE, which no store time reaches: the row is never hidden, purged or withheld from a watch, rather
+     * than hidden at once by a deadline that wrapped negative.
+     */
+    @Test
+    @Timeout(30)
+    void theLargestAcceptedGraceNeverExpiresARow(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var types = flaggedTypes(Duration.ofSeconds(9223372036854775L));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var s = clocked(types, volume, now);
+        var key = type.keyOf(cert("a", 1));
+        Iterator<ChangeFeed.Change> changes = s.feed().watch(TYPE, null);
+        try {
+            long a = put(s, type, cert("a", 1));
+            var deletion = changes.next();
+            assertEquals(a, deletion.revision);
+            assertEquals(Long.MAX_VALUE, deletion.deadlineMs, "saturated, not wrapped");
+            now.set(1_000_000);
+            assertEquals(1000, s.get(TYPE, key, NS, "").deletedAtMs);
+            assertTrue(s.feed().deliverable(TYPE, a));
+            assertFalse(s.feed().resumeMustRelist(TYPE, a));
+            assertEquals(0, s.purgeExpired());
+            assertEquals(1000, s.get(TYPE, key, NS, "").deletedAtMs);
+        } finally {
+            ((AutoCloseable) changes).close();
+        }
+    }
+
+    /** The generated watch's check: only a type with a grace needs one, and a type the store lacks is refused. */
+    @Test
+    @Timeout(30)
+    void onlyATypeWithAGraceGetsAPerDeliveryCheck(@org.junit.jupiter.api.io.TempDir java.nio.file.Path volume)
+            throws Exception {
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var graced = clocked(flaggedTypes(Duration.ofMillis(500)), volume, now);
+        assertTrue(graced.deliverable(TYPE, (Long r) -> r) != null);
+        assertThrows(IllegalArgumentException.class, () -> graced.deliverable("no.Such", (Long r) -> r),
+                "never left unchecked");
+        restart();
+        var plain = clocked(flaggedTypes(null), volume, now);
+        assertNull(plain.deliverable(TYPE, (Long r) -> r), "no change of a type with no grace carries a deadline");
     }
 
     @Test
@@ -1560,12 +1661,13 @@ class RecordStoreTest {
             now.set(1500);
             assertFalse(live.deliverable.test(deletion),
                     "live: taken from the feed before its deadline, never handed on at or after it");
-            assertTrue(live.deliverable.test(first), "a change that cannot expire is still delivered");
+            assertFalse(live.deliverable.test(first),
+                    "nor an earlier change of its type, which may be the expired row's live write (conservative)");
             var replayed = hub.watch(older.scope, older.revision, older.changes, c -> c.getRevision());
             opened.add(replayed);
             var replayedFirst = replayed.next();
             assertEquals(x, replayedFirst.getRevision());
-            assertTrue(older.deliverable.test(replayedFirst));
+            assertFalse(older.deliverable.test(replayedFirst), "replay: nor the change before it");
             var replayedDeletion = replayed.next();
             assertEquals(a, replayedDeletion.getRevision());
             assertFalse(older.deliverable.test(replayedDeletion), "replay: the buffer's copy is never handed on");
@@ -1583,6 +1685,106 @@ class RecordStoreTest {
             for (Iterator<Query.LetsEncryptCertWatchChange> it : opened) {
                 ((AutoCloseable) it).close();
             }
+        }
+    }
+
+    /**
+     * The per-delivery check through the real generated stream (tacplus#1303, #1313): the generated RecordMap
+     * wrapper served over gRPC, the generated plane, and this store. Two watchers share one scope. One keeps up,
+     * and gets a row's live write and then its soft deletion, both within the grace. The other lags: its snapshot
+     * is far larger than its flow-control window, so its stream waits on the transport while both changes sit in
+     * the scope's buffer. Once the deletion's deadline has passed, it gets OUT_OF_RANGE instead of either frame:
+     * not the deletion, and not the row's earlier live bytes.
+     */
+    @Test
+    @Timeout(60)
+    void aLaggingWatcherIsRelistedOverTheGeneratedStreamInsteadOfGivenAnExpiredRow(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path volume) throws Exception {
+        var types = flaggedTypes(Duration.ofMillis(500));
+        var type = types.byName(TYPE);
+        var now = new java.util.concurrent.atomic.AtomicLong(1000);
+        var s = clocked(types, volume, now);
+        var filler = com.google.protobuf.ByteString.copyFrom(new byte[16 * 1024]);
+        int big = 40;
+        for (int i = 0; i < big; i++) {
+            put(s, type, cert("big" + i, 0).toBuilder()
+                    .setCertmagicState(CertMagicState.newBuilder().setValue(filler)).build());
+        }
+
+        Authorizer authorizer = new Authorizer(sink -> { }) {
+            @Override
+            public TokenWrapper authorize(String fullMethod, Object request) throws ProtoException {
+                String header = Authorizer.AUTH_HEADER_CTX_KEY.get();
+                if (header == null || header.isEmpty()) {
+                    return null;
+                }
+                TokenWrapper tw = TokenWrapper.parse(header.replaceFirst("^Bearer ", ""));
+                Auth.recordVerifiedToken(tw);
+                return tw;
+            }
+        };
+        authorizer.setHostIdentity(NS, "spiffe://cav" + NS + "/services/stratum");
+        var registry = new java.util.concurrent.ConcurrentHashMap<String, StratumRecordMaps.Handle>();
+        var plane = new StratumRecordMaps(() -> new StratumStores(s.hazelcast()), () -> s, () -> registry);
+        Server server = NettyServerBuilder.forPort(0)
+                .addService(ServerInterceptors.intercept(new RecordMap(plane, authorizer),
+                        Authorizer.headerCaptureInterceptor()))
+                .build()
+                .start();
+        var b64 = java.util.Base64.getUrlEncoder().withoutPadding();
+        String token = b64.encodeToString("{\"alg\":\"none\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                + "." + b64.encodeToString(("{\"namespace\":\"" + NS + "\",\"sub\":\"spiffe://cav" + NS
+                        + "/services/letsencrypt\"}").getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                + ".stub-signature";
+        Metadata md = new Metadata();
+        md.put(Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER), "Bearer " + token);
+        ManagedChannel keepingUp = NettyChannelBuilder.forTarget("localhost:" + server.getPort())
+                .negotiationType(NegotiationType.PLAINTEXT).build();
+        // Its own connection, with a window a small part of the snapshot, so its stream waits on the transport.
+        // Should the transport ever buffer the whole snapshot, the deltas go out before the deadline and this
+        // test fails: never a false pass.
+        ManagedChannel lagging = NettyChannelBuilder.forTarget("localhost:" + server.getPort())
+                .negotiationType(NegotiationType.PLAINTEXT).flowControlWindow(64 * 1024).build();
+        Context.CancellableContext ctx = Context.current().withCancellation();
+        try {
+            var req = Query.WatchLetsEncryptCertChangesRequest.newBuilder().setTargetTenant("acme0001").build();
+            Iterator<Query.LetsEncryptCertWatchEvent> up = ctx.call(() -> RecordMapGrpc.newBlockingStub(keepingUp)
+                    .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(md))
+                    .withDeadlineAfter(30, TimeUnit.SECONDS).watchLetsEncryptCertChanges(req));
+            int items = 0;
+            while (!up.next().hasSnapshotDone()) {
+                items++;
+            }
+            assertEquals(big, items);
+            Iterator<Query.LetsEncryptCertWatchEvent> behind = ctx.call(() -> RecordMapGrpc.newBlockingStub(lagging)
+                    .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(md))
+                    .withDeadlineAfter(30, TimeUnit.SECONDS).watchLetsEncryptCertChanges(req));
+            // Its snapshot was taken (before the writes below) and its stream has begun.
+            assertTrue(behind.next().hasSnapshotItem());
+
+            long live = put(s, type, cert("a", 0));
+            long deleted = put(s, type, cert("a", 1));
+            var first = up.next();
+            assertEquals(live, first.getDelta().getRevision());
+            var second = up.next();
+            assertEquals(deleted, second.getDelta().getRevision(), "within its grace the deletion is delivered");
+
+            now.set(1500);
+            items = 1;
+            Query.LetsEncryptCertWatchEvent e;
+            while (!(e = behind.next()).hasSnapshotDone()) {
+                assertTrue(e.hasSnapshotItem(), e.toString());
+                items++;
+            }
+            assertEquals(big, items);
+            var relisted = assertThrows(StatusRuntimeException.class, behind::next,
+                    "neither buffered change is handed on past the deadline");
+            assertEquals(Status.Code.OUT_OF_RANGE, relisted.getStatus().getCode());
+        } finally {
+            ctx.cancel(null);
+            keepingUp.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            lagging.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
         }
     }
 
