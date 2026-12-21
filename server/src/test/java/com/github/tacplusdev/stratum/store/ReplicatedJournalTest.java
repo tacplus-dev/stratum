@@ -638,7 +638,9 @@ class ReplicatedJournalTest {
         stop(nodes.get(2));
         settle(2, 2);
         acked.put("x", retrying(nodes.get(0).store, put(cert("x", 2))));
-        assertTrue(nodes.get(1).journal.status().epoch() > nodes.get(2).journal.status().epoch());
+        try (MemberJournal stopped = MemberJournal.open(nodes.get(2).dir, TENANT, MAX_LINE)) {
+            assertTrue(nodes.get(1).journal.status().epoch() > stopped.status().epoch());
+        }
         for (Node n : new ArrayList<>(live)) {
             stop(n);
         }
@@ -775,6 +777,37 @@ class ReplicatedJournalTest {
         settle();
         // The unacknowledged line was durable on one member: its outcome is the reign's, and it is applied.
         assertEverywhere(Map.of("a", a, "u", 1_000_000L));
+    }
+
+    @Test
+    void aReplacedJournalCannotSpeakForTheVolume() throws Exception {
+        Path dir = Files.createDirectories(root.resolve("handoff"));
+        MemberJournal old = MemberJournal.open(dir, TENANT, MAX_LINE);
+        try (old) {
+            assertTrue(old.promise(1).accepted());
+            old.install(1, 0, List.of());
+            old.reigned(1, java.util.Set.of("old"));
+            assertTrue(old.ready());
+            assertThrows(IOException.class, () -> MemberJournal.open(dir, TENANT, MAX_LINE));
+        }
+        try (MemberJournal replacement = MemberJournal.open(dir, TENANT, MAX_LINE)) {
+            assertTrue(replacement.promise(2).accepted());
+            replacement.install(2, 0, List.of());
+            assertFalse(old.ready());
+            // A late completion of the old reign cannot authorize reads again.
+            old.reigned(1, java.util.Set.of("old"));
+            assertEquals(0, old.completed().epoch());
+            assertThrows(IOException.class, old::status);
+            assertThrows(IOException.class, () -> old.installChunk("late", 1, 0, List.of(), false));
+            assertThrows(IOException.class, () -> old.install(1, 0, List.of()));
+            RedoAppend line = RedoAppend.newBuilder().setSeq(1).setDurability(Durability.DURABILITY_LOCAL)
+                    .addChanges(RecordStoreTest.deleteChange("late", 1)).build();
+            assertThrows(IOException.class, () -> old.append(1, line));
+        }
+        try (MemberJournal reopened = MemberJournal.open(dir, TENANT, MAX_LINE)) {
+            assertEquals(2, reopened.status().epoch());
+            assertEquals(0, reopened.status().lastSeq());
+        }
     }
 
     @Test
