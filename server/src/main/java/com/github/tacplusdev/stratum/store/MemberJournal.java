@@ -75,7 +75,7 @@ import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.Redo
  * <p>Readiness (stratum#102): the journal is {@link #ready} once the sequencer
  * has told it ({@link #reigned}) that the reign whose baseline it holds is
  * complete, and stops being ready at the first append that fails or is refused,
- * a promise of a newer reign, or the install of another baseline.
+ * a promise of a newer reign, the install of another baseline, or close.
  */
 public final class MemberJournal implements AutoCloseable {
 
@@ -354,8 +354,15 @@ public final class MemberJournal implements AutoCloseable {
     // The reign protocol (ReplicatedJournal)
     // -----------------------------------------------------------------------
 
+    private void requireLock() throws IOException {
+        if (!locked()) {
+            throw new IOException("member journal " + dir + " is closed");
+        }
+    }
+
     /** This journal's place, without a promise. */
     public synchronized Status status() throws IOException {
+        requireLock();
         if (uncertain) {
             onIo(() -> {
                 reloadIfUncertain();
@@ -402,6 +409,7 @@ public final class MemberJournal implements AutoCloseable {
      */
     public synchronized void installChunk(String id, long e, long seq, List<RedoChange> chunk, boolean last)
             throws IOException {
+        requireLock();
         if (e < promised) {
             throw new IOException("baseline of reign " + e + " is below this journal's promise " + promised);
         }
@@ -506,7 +514,7 @@ public final class MemberJournal implements AutoCloseable {
      * been promised since.
      */
     public synchronized void reigned(long e, Set<String> members) {
-        if (initialized && !uncertain && epoch == e && promised == e) {
+        if (locked() && initialized && !uncertain && epoch == e && promised == e) {
             completed = new Reign(e, Set.copyOf(members));
         }
     }
@@ -692,6 +700,8 @@ public final class MemberJournal implements AutoCloseable {
     public synchronized void close() {
         // Not shutdownNow: an interrupt would close a journal file mid-write. No call is running (each holds
         // this monitor until its file operation is done), so nothing is left on the thread.
+        // Revoke lock-free reads before another journal can take the volume.
+        completed = Reign.NONE;
         io.shutdown();
         if (lockChannel.isOpen()) {
             try {
