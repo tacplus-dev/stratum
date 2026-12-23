@@ -5,10 +5,6 @@ Stratum is the platform's record store: one per tenant, it holds that tenant's t
 Watch), and makes every write durable in the journals its members keep, each on its own volume, before applying it. See [design.md](design.md),
 [RECORD_EVENT_ARCHITECTURE.md](RECORD_EVENT_ARCHITECTURE.md) and [docs/DURABILITY.md](docs/DURABILITY.md).
 
-It also holds the tenant's settings that `/system` services keep in memory only, and pushes them to their
-owners: the kernel's sign-in settings are `configpush.TenantSliceRecord` field 1, value a binary
-`credentials.KernelTenantSettings` ([docs/CONFIG_PUSH.md](docs/CONFIG_PUSH.md)).
-
 ## Build
 
 ```

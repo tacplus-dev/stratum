@@ -35,30 +35,7 @@ option (spec.int_const) = {name: "DEFAULT_PORT", value: 8443};
 // Stratum is the record store. Records are written through its own generated
 // write surface and never ingested from the event bus (decisions:
 // tacplus-dev/roadmap stratum-per-tenant-2026-10-25.md, item 3).
-//
-// config_push: the tenant's settings its /system owners hold in memory only
-// (kernel's sign-in settings, tacplus-dev/kernel#70) live here, as the sys
-// record configpush.TenantSliceRecord {slice_field, value}, keyed by the
-// owner's registered tenant_slice_field, on the record plane's S2S half. The
-// generated ServiceManager watches those entries and pushes each acked write
-// to its owner over configpush.ConfigPush (tacplus#927; tacplus-dev/roadmap
-// decisions/skipper-and-admiral-2026-11-01.md, addendum 2026-11-19). The
-// owners are the services registry.yaml gives a tenant_slice_field. See
-// docs/CONFIG_PUSH.md.
-//
-// config_push_writers: a tenant's settings are written only through its own
-// tenant API, by a tenant admin or a tenant-side test client holding the exact
-// per-operation grant in that tenant; the fleet pipeline never seeds them
-// (tacplus#1256; tacplus-dev/roadmap decisions/tenant-settings-writer-2026-12-08.md,
-// December 9 clarification). tacplus generates CreateTenantSliceRecord,
-// UpdateTenantSliceRecord and DeleteTenantSliceRecord on SliceWriter below; no
-// wildcard grant reaches them, and the generated authorizer admits only a
-// caller in this instance's own tenant. No auth_actors: direct callers
-// only, no delegate may carry a user's token here.
-option (spec.record_store) = {
-  no_bus_ingest: true, config_push: true,
-  config_push_writers: {c2s_service: "stratum.SliceWriter"}
-};
+option (spec.record_store) = {no_bus_ingest: true};
 
 // ============================================================================
 // Config
@@ -209,18 +186,6 @@ message StratumTenantConfig {
 // (tacplus-dev/tacplus#212).
 service StratumMembers {
   option (spec.member_port) = {};
-}
-
-// ============================================================================
-// Slice writer
-// ============================================================================
-
-// SliceWriter is the tenant API that writes this tenant's pushed config slices
-// (configpush.TenantSliceRecord): tacplus generates its Create, Update and
-// Delete TenantSliceRecord RPCs from (spec.record_store).config_push_writers.
-// See docs/CONFIG_PUSH.md.
-service SliceWriter {
-  option (spec.service_c2s) = {auth_entitled_users: true};
 }
 
 // ============================================================================

@@ -55,15 +55,13 @@ import com.github.tacplusdev.stratum.StratumRecordTypes;
 import com.github.tacplusdev.stratum.StratumStores;
 import com.github.tacplusdev.stratum.hazelcast.MemberNetwork;
 import com.github.tacplusdev.stratum.hazelcast.StratumMapConfig;
-import com.github.tacplusdev.stratum.model.chassis.backoff.Backoff;
-import com.github.tacplusdev.stratum.model.chassis.configpush.ConfigPushFeed;
-import com.github.tacplusdev.stratum.model.chassis.configpush.ConfigPushPublisher;
 import com.github.tacplusdev.stratum.model.types.services.letsencrypt.Letsencrypt.LetsEncryptCert;
-import com.github.tacplusdev.stratum.model.types.sys.configpush.Configpush;
 import com.github.tacplusdev.stratum.model.types.sys.errors.ProtoException;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoAppend;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoChange;
+import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoKey;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoOp;
+import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoReplayEntry;
 import com.github.tacplusdev.stratum.model.types.sys.spec.Spec.Durability;
 import com.github.tacplusdev.stratum.model.types.vservices.query.Query;
 
@@ -1069,6 +1067,50 @@ class ReplicatedJournalTest {
         assertEverywhere(Map.of("a", rev));
     }
 
+    /**
+     * A journal written before kernel#134 holds entries of the retired config push record,
+     * {@code configpush.TenantSliceRecord}, which this build does not hold: every member starts on it, holds no such
+     * row, keeps every other row at its revision, and issues no revision the retired entry already took. Each
+     * restart's reign folds the journal into a baseline, which the store replays and the next restart starts from,
+     * and which keeps the entry: a type this build does not hold stays in the log.
+     */
+    @Test
+    @Timeout(300)
+    void aRestartOverARetiredRecordTypesEntryKeepsEveryOtherRow() throws Exception {
+        String retired = "configpush.TenantSliceRecord";
+        assertNull(new StratumRecordTypes().byName(retired));
+        List<Node> nodes = startAll();
+        Node seq = settle();
+        long a = write(seq.store, put(cert("a", 1)));
+        long taken = a + 2 * RecordStore.REVISION_FLOOR_STEP; // above the floor the write above reserved
+        seq.log.append(RedoAppend.newBuilder().setSeq(seq.journal.status().lastSeq() + 1)
+                .setDurability(Durability.DURABILITY_LOCAL)
+                .addChanges(RedoChange.newBuilder().setRecordType(retired).setKey(RedoKey.newBuilder().setIntKey(1))
+                        .setOp(RedoOp.REDO_OP_PUT).setRevision(taken)
+                        .setValue(com.google.protobuf.ByteString.copyFrom(new byte[] {8, 1}))) // slice_field: 1
+                .build()).get(10, TimeUnit.SECONDS);
+
+        for (int restart = 1; restart <= 2; restart++) {
+            for (Node n : new ArrayList<>(live)) {
+                stop(n);
+            }
+            for (Node n : nodes) {
+                restart(n);
+            }
+            seq = settle();
+            assertEverywhere(Map.of("a", a));
+            assertTrue(seq.hz.getMap(retired).isEmpty(), "restart " + restart);
+            for (Node n : live) {
+                assertEquals(List.of(taken), n.journal.entries().stream().filter(RedoReplayEntry::getFromSnapshot)
+                        .flatMap(e -> e.getChangesList().stream()).filter(c -> c.getRecordType().equals(retired))
+                        .map(RedoChange::getRevision).toList(), "member " + n.id + "'s baseline, restart " + restart);
+            }
+        }
+        long b = write(seq.store, put(cert("b", 1)));
+        assertTrue(b > taken, "revision " + b + " after the retired entry's " + taken);
+        assertEverywhere(Map.of("a", a, "b", b));
+    }
+
     // -----------------------------------------------------------------------
     // Journal I/O is never interrupted (tacplus-dev/tacplus#1295)
     // -----------------------------------------------------------------------
@@ -1137,8 +1179,6 @@ class ReplicatedJournalTest {
     // Watch continuity across members and restarts (tacplus#1277)
     // -----------------------------------------------------------------------
 
-    private static final String SLICE = StratumRecordTypes.CONFIGPUSH_TENANT_SLICE_RECORD.fullName();
-
     /** The generated plane over {@code n}'s store, as the generated ServiceManager builds it. */
     private static StratumRecordMaps plane(Node n) {
         StratumStores stores = new StratumStores(n.hz);
@@ -1161,13 +1201,9 @@ class ReplicatedJournalTest {
         }
     }
 
-    /** Creates slice field 1 through the slice writer on {@code s}; its revision. */
-    private static long createSlice(RecordStore s) {
-        return new TenantSliceWriter(() -> s).createTenantSliceRecord(null,
-                Configpush.CreateTenantSliceRecordRequest.newBuilder()
-                        .setItem(Configpush.TenantSliceRecord.newBuilder().setSliceField(1)
-                                .setValue(com.google.protobuf.ByteString.copyFromUtf8("settings")))
-                        .setTargetTenant(TENANT).build()).getRevision();
+    /** A fresh watch of the test's certs. */
+    private static Query.WatchLetsEncryptCertChangesRequest watchCerts() {
+        return Query.WatchLetsEncryptCertChangesRequest.newBuilder().setNamespace(cert("a", 1).getNamespace()).build();
     }
 
     /**
@@ -1175,8 +1211,7 @@ class ReplicatedJournalTest {
      * empty snapshot (an iterator, never null) at a revision no lower than the deletion, so a receiver may drop
      * what it holds that the snapshot does not. The same after a full stop and restart of all three members,
      * where no member's change feed has delivered anything yet: at revision 0 a receiver keeps what it holds
-     * (tacplus#1285), and a deleted row would outlive the restart. Both shapes of the generated watch: the
-     * namespace-free config push record, which the store's own feed watches, and a namespaced record.
+     * (tacplus#1285), and a deleted row would outlive the restart.
      */
     @Test
     @Timeout(300)
@@ -1184,16 +1219,12 @@ class ReplicatedJournalTest {
             throws Exception {
         List<Node> nodes = startAll();
         Node seq = settle();
-        long created = createSlice(seq.store);
-        long sliceGone = new TenantSliceWriter(() -> seq.store).deleteTenantSliceRecord(null,
-                Configpush.DeleteTenantSliceRecordRequest.newBuilder().setSliceField(1)
-                        .setExpectedRevision(created).setTargetTenant(TENANT).build()).getRevision();
-        write(seq.store, put(cert("a", 1)));
+        long created = write(seq.store, put(cert("a", 1)));
         long certGone = write(seq.store, delete("a"));
         for (Node n : live) {
             waitFor(() -> n.store.feed().lastRevision(TYPE) >= certGone);
         }
-        assertEverySnapshotIsEmptyFrom(sliceGone, certGone, "");
+        assertEverySnapshotIsEmptyFrom(certGone, "");
 
         for (Node n : new ArrayList<>(live)) {
             stop(n);
@@ -1202,21 +1233,21 @@ class ReplicatedJournalTest {
             restart(n);
         }
         settle();
-        assertEverySnapshotIsEmptyFrom(sliceGone, certGone, " after a full restart");
+        assertEverySnapshotIsEmptyFrom(certGone, " after a full restart");
 
         // On every member, a caller disconnected before the delete must be told to relist even if the
         // feed stays idle. The new snapshot's cursor must then be resumable, including on a peer.
         for (Node n : live) {
             StratumRecordMaps plane = plane(n);
-            var req = Query.WatchTenantSliceRecordChangesRequest.newBuilder().setTargetTenant(TENANT).build();
+            var req = watchCerts();
             var stale = req.toBuilder().setFromRevision(created).build();
             var error = assertThrows(ProtoException.class,
-                    () -> whenReadable(() -> plane.watchTenantSliceRecordChanges(null, stale)), "member " + n.id);
+                    () -> whenReadable(() -> plane.watchLetsEncryptCertChanges(null, stale)), "member " + n.id);
             assertEquals(ProtoException.OUT_OF_RANGE, error.getCode(), "member " + n.id);
-            var snapshot = whenReadable(() -> plane.watchTenantSliceRecordChanges(null, req));
+            var snapshot = whenReadable(() -> plane.watchLetsEncryptCertChanges(null, req));
             var resume = req.toBuilder().setFromRevision(snapshot.revision).build();
             assertEquals(snapshot.revision,
-                    whenReadable(() -> plane.watchTenantSliceRecordChanges(null, resume)).revision);
+                    whenReadable(() -> plane.watchLetsEncryptCertChanges(null, resume)).revision);
         }
     }
 
@@ -1252,19 +1283,11 @@ class ReplicatedJournalTest {
         }
     }
 
-    private void assertEverySnapshotIsEmptyFrom(long sliceGone, long certGone, String when) throws Exception {
+    private void assertEverySnapshotIsEmptyFrom(long certGone, String when) throws Exception {
         for (Node n : live) {
             StratumRecordMaps plane = plane(n);
             String member = "member " + n.id + when;
-            var slices = whenReadable(() -> plane.watchTenantSliceRecordChanges(null,
-                    Query.WatchTenantSliceRecordChangesRequest.newBuilder().setTargetTenant(TENANT).build()));
-            assertNotNull(slices.snapshot, member + ": an empty snapshot is an iterator, never null");
-            assertFalse(slices.snapshot.hasNext(), member + ": the slice was deleted");
-            assertTrue(slices.revision >= sliceGone,
-                    member + ": the slices' snapshot is at " + slices.revision + ", the deletion at " + sliceGone);
-            var certs = whenReadable(() -> plane.watchLetsEncryptCertChanges(null,
-                    Query.WatchLetsEncryptCertChangesRequest.newBuilder()
-                            .setNamespace(cert("a", 1).getNamespace()).build()));
+            var certs = whenReadable(() -> plane.watchLetsEncryptCertChanges(null, watchCerts()));
             assertNotNull(certs.snapshot, member + ": an empty snapshot is an iterator, never null");
             assertFalse(certs.snapshot.hasNext(), member + ": the cert was deleted");
             assertTrue(certs.revision >= certGone,
@@ -1273,52 +1296,48 @@ class ReplicatedJournalTest {
     }
 
     /**
-     * The store's own config push feed watches again once its watch ends, with no write to wake it. A reign
-     * after the sequencer leaves rebuilds the maps and ends every watch on every member, and each surviving
-     * member's feed (the generated ConfigPushFeed over the generated plane, wired as the generated
-     * ServiceManager wires it) opens a new watch with a complete snapshot and holds exactly one subscription
-     * of the store's feed: the ended one is closed. Nothing is written after the feeds start.
+     * A reign after the sequencer leaves rebuilds the maps and ends every watch on every member, idle or not: the
+     * end wakes the generated watch's reader with no write to do it, the subscription is gone, and a new watch
+     * opens with a complete snapshot. Nothing is written after the watches open.
      */
     @Test
     @Timeout(300)
-    void anIdleInternalFeedWatchesAgainWhenAReignEndsItsWatch() throws Exception {
+    void anIdleWatchIsWokenAndWatchesAgainWhenAReignEndsIt() throws Exception {
         List<Node> nodes = startAll();
         Node seq = settle();
-        long created = createSlice(seq.store);
+        long created = write(seq.store, put(cert("a", 1)));
         // The change topic is ordered: once every member delivers this write, every earlier reign's reset has
-        // reached its feed too, so only the reign below ends the feeds' watches.
+        // reached its feed too, so only the reign below ends the watches.
         for (Node n : live) {
-            waitFor(() -> n.store.feed().lastRevision(SLICE) >= created);
+            waitFor(() -> n.store.feed().lastRevision(TYPE) >= created);
         }
-        ConfigPushPublisher publisher = new ConfigPushPublisher(Map.of(),
-                (owner, acks) -> { throw new AssertionError("no owner is registered"); }, (task, delay) -> { });
-        Map<Integer, List<Long>> watched = new ConcurrentHashMap<>();
-        List<ConfigPushFeed> feeds = new ArrayList<>();
+        ExecutorService readers = Executors.newCachedThreadPool();
         try {
+            Map<Node, Future<?>> idle = new LinkedHashMap<>();
             for (Node n : nodes) {
-                List<Long> revisions = new java.util.concurrent.CopyOnWriteArrayList<>();
-                watched.put(n.id, revisions);
-                ConfigPushFeed feed = feed(n, publisher, revisions);
-                feeds.add(feed);
-                feed.start();
-            }
-            Map<Integer, Integer> before = new LinkedHashMap<>();
-            for (Node n : nodes) {
-                waitFor(() -> !watched.get(n.id).isEmpty() && n.store.feed().watchers() == 1);
-                before.put(n.id, watched.get(n.id).size());
+                var changes = whenReadable(() -> plane(n).watchLetsEncryptCertChanges(null, watchCerts())).changes.get();
+                assertEquals(1, n.store.feed().watchers());
+                idle.put(n, readers.submit(() -> {
+                    while (changes.hasNext()) {
+                        changes.next(); // the write above, from the feed's history; then it waits
+                    }
+                }));
             }
 
             stop(seq);
             settle(2, 2);
             for (Node n : live) {
-                List<Long> revisions = watched.get(n.id);
-                waitFor(() -> revisions.size() > before.get(n.id) && n.store.feed().watchers() == 1);
-                long last = revisions.get(revisions.size() - 1);
-                assertTrue(last >= created, "member " + n.id + "'s new watch's snapshot is at " + last);
+                var ended = assertThrows(ExecutionException.class, () -> idle.get(n).get(60, TimeUnit.SECONDS),
+                        "member " + n.id + "'s idle watch");
+                assertEquals(io.grpc.Status.Code.UNAVAILABLE, io.grpc.Status.fromThrowable(ended).getCode());
+                assertEquals(0, n.store.feed().watchers());
+                var again = whenReadable(() -> plane(n).watchLetsEncryptCertChanges(null, watchCerts()));
+                assertEquals(cert("a", 1), again.snapshot.next());
+                assertFalse(again.snapshot.hasNext());
+                assertTrue(again.revision >= created, "member " + n.id + "'s new snapshot is at " + again.revision);
             }
         } finally {
-            feeds.forEach(ConfigPushFeed::close);
-            publisher.close();
+            readers.shutdownNow();
         }
     }
 
@@ -1582,8 +1601,8 @@ class ReplicatedJournalTest {
     }
 
     /**
-     * Each of {@code members} refuses (UNAVAILABLE) a watch of the certs, a watch of the slices and a Get of the
-     * first of the {@code missing} rows, which the maps lost; {@code holder} holds the replayed mark.
+     * Each of {@code members} refuses (UNAVAILABLE) a watch of the certs and a Get of the first of the
+     * {@code missing} rows, which the maps lost; {@code holder} holds the replayed mark.
      */
     private static void assertNoReadServed(List<Map.Entry<Node, String>> members, Node holder,
             Map<String, Long> acked, List<String> missing) {
@@ -1595,7 +1614,7 @@ class ReplicatedJournalTest {
             Node n = e.getKey();
             String member = e.getValue();
             StratumRecordMaps plane = plane(n);
-            expected.add(member + ": UNAVAILABLE, UNAVAILABLE, UNAVAILABLE");
+            expected.add(member + ": UNAVAILABLE, UNAVAILABLE");
             served.add(member + ": " + answer(() -> {
                 var w = plane.watchLetsEncryptCertChanges(null,
                         Query.WatchLetsEncryptCertChangesRequest.newBuilder().setNamespace(ns).build());
@@ -1604,9 +1623,7 @@ class ReplicatedJournalTest {
                     rows++;
                 }
                 return "a snapshot of " + rows + " of " + acked.size() + " rows at revision " + w.revision;
-            }) + ", " + answer(() -> "a slice snapshot at revision " + plane.watchTenantSliceRecordChanges(null,
-                    Query.WatchTenantSliceRecordChangesRequest.newBuilder().setTargetTenant(TENANT).build()).revision)
-                    + ", " + answer(() -> "lost row " + gone + " at revision " + n.store.get(TYPE,
+            }) + ", " + answer(() -> "lost row " + gone + " at revision " + n.store.get(TYPE,
                     StratumRecordTypes.letsEncryptCertKey(gone), ns, "").revision));
         }
         com.hazelcast.map.IMap<String, Long> meta = holder.hz.getMap(RecordStore.META_MAP);
@@ -1660,43 +1677,6 @@ class ReplicatedJournalTest {
             }
             return "code " + e.getCode() + ": " + e.getMessage();
         }
-    }
-
-    /**
-     * The generated ConfigPushFeed over {@code n}'s generated plane, wired as the generated ServiceManager wires
-     * it (no caller, the instance's own tid, the subscription closed with the watch); each watch it opens adds
-     * its snapshot's revision to {@code revisions}. The generated ServiceManager builds its feed inline, with no
-     * factory a test can call, so this mirrors that wiring (as TenantSliceRecordPushTest does).
-     */
-    private static ConfigPushFeed feed(Node n, ConfigPushPublisher publisher, List<Long> revisions) {
-        StratumRecordMaps plane = plane(n);
-        return new ConfigPushFeed(publisher, () -> {
-            var src = plane.watchTenantSliceRecordChanges(null,
-                    Query.WatchTenantSliceRecordChangesRequest.newBuilder().setTargetTenant(TENANT).build());
-            Iterator<Query.TenantSliceRecordWatchChange> changes = src.changes == null ? null : src.changes.get();
-            revisions.add(src.revision);
-            final class SliceChanges implements Iterator<ConfigPushFeed.Change>, AutoCloseable {
-                @Override
-                public boolean hasNext() {
-                    return changes.hasNext();
-                }
-
-                @Override
-                public ConfigPushFeed.Change next() {
-                    Query.TenantSliceRecordWatchChange c = changes.next();
-                    return new ConfigPushFeed.Change(c.getItem(), c.getRevision(),
-                            c.getType() == Query.RecordChangeType.RECORD_CHANGE_TYPE_DELETE);
-                }
-
-                @Override
-                public void close() throws Exception {
-                    if (changes instanceof AutoCloseable subscription) {
-                        subscription.close();
-                    }
-                }
-            }
-            return new ConfigPushFeed.Source(src.snapshot, src.revision, changes == null ? null : new SliceChanges());
-        }, Backoff.THREAD_SLEEPER);
     }
 
     // -----------------------------------------------------------------------

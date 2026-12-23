@@ -290,17 +290,13 @@ public final class RecordMapImplGenerator {
             // refuses to generate one that does not. Without it there is no tenant to
             // scope the handle to, and the emitted query would be the unscoped one
             // whose first cross-tenant row halts the JVM in the generated wrapper. Fail
-            // the build instead, rather than picking a substitute. The one exception
-            // is configpush.TenantSliceRecord, which is no (spec.record): its every
-            // entry is this instance's tenant's, held there by the tenant door
-            // (RecordDiscovery.tenantSliceRecord), so it has no namespace to scope by.
-            if (e.storeNamespaceField.isEmpty() && !e.s2sOnly) {
+            // the build instead, rather than picking a substitute.
+            if (e.storeNamespaceField.isEmpty()) {
                 throw new IOException(e.protoPackage + "." + t + " declares (spec.record) but no"
                         + " (spec.store_namespace) field; the record query plane cannot scope a"
                         + " query to a tenant it cannot read off the row");
             }
-            // null: the record carries no namespace.
-            String nsGetter = e.storeNamespaceField.isEmpty() ? null : "get" + pascal(e.storeNamespaceField);
+            String nsGetter = "get" + pascal(e.storeNamespaceField);
             boolean hasFilter = !e.queryFields.isEmpty();
             String filterTy = msgs + "." + t + "Filter";
             String parseFn = "parse" + t + "Filter";
@@ -331,8 +327,7 @@ public final class RecordMapImplGenerator {
 
             // The store chooses the source. The generated predicate always checks
             // namespace first, then the requested filter and deletion policy.
-            // A record with no namespace is the instance's tenant's, every row.
-            String condition = (nsGetter == null ? "true" : "inNamespace(h, ev." + nsGetter + "())")
+            String condition = "inNamespace(h, ev." + nsGetter + "())"
                     + (hasFilter ? " && " + matchExpr
                             : deletedGetter.isEmpty()
                                     ? ""
@@ -452,8 +447,8 @@ public final class RecordMapImplGenerator {
             w.println(bindFilter);
             w.println("        java.util.List<" + fqn + "> matches = new ArrayList<>();");
             w.println(matchScan);
-            // The page key is a string; an integer key (TenantSliceRecord's
-            // slice_field) is zero-padded so its pages keep numeric order.
+            // The page key is a string; an integer key is zero-padded so its
+            // pages keep numeric order.
             String pageKey = e.stringKey() ? "ev." + keyGetter + "()" : "StratumHandler.i64Key(ev." + keyGetter + "())";
             w.println("        return StratumHandler.pageSorted(matches, page, ev -> java.util.List.of(" + pageKey + "));");
             w.println("    }");
@@ -558,7 +553,7 @@ public final class RecordMapImplGenerator {
             }
         }
 
-        if (records.stream().anyMatch(e -> !e.isPrivate && !e.clientWrites)) {
+        if (records.stream().anyMatch(e -> !e.isPrivate)) {
             w.println();
             w.println("    /** The operation, all or nothing, once the journal has acked it. */");
             w.println("    @Override");
@@ -580,8 +575,6 @@ public final class RecordMapImplGenerator {
             w.println("        return store().apply(" + msgs + ".RecordApplyRequest.newBuilder()");
             w.println("                .addOps(op).setDurability(durability).setTraceId(traceId).build()).getResults(0);");
             w.println("    }");
-        }
-        if (records.stream().anyMatch(e -> !e.isPrivate)) {
             w.println();
             w.println("    /** A record watch change for a committed change of the feed. */");
             w.println("    private static " + msgs + ".RecordChangeType changeType(ChangeFeed.Kind kind) {");
@@ -614,9 +607,7 @@ public final class RecordMapImplGenerator {
     /**
      * The write surface of one record type: Get, the four writes (only
      * InsertIfAbsent for an APPEND_ONLY type, as tacplus emits it) and
-     * Watch<T>Changes. Every write is a one-op Apply on the store. nsGetter is
-     * null for a record with no namespace: its Get and its watch are held to
-     * none ("", every entry of the instance's tenant).
+     * Watch<T>Changes. Every write is a one-op Apply on the store.
      */
     private static void writeSurface(PrintWriter w, String msgs, RecordDiscovery.RecordDecl e,
                                      String fqn, String nsGetter) {
@@ -629,23 +620,21 @@ public final class RecordMapImplGenerator {
         w.println("    public " + msgs + ".Get" + t + "Response " + lower("Get" + t)
                 + "(Caller caller, " + msgs + ".Get" + t + "Request req) throws ProtoException {");
         w.println("        RecordStore.Stored s = store().get(\"" + e.fullName() + "\", " + keyFn + "(req." + keyGetter
-                + "()), " + (nsGetter == null ? "\"\"" : "req." + nsGetter + "()") + ", req.getTraceId());");
+                + "()), req." + nsGetter + "(), req.getTraceId());");
         w.println("        return " + msgs + ".Get" + t + "Response.newBuilder()");
         w.println("                .setItem((" + fqn + ") s.row).setRevision(s.revision).build();");
         w.println("    }");
 
-        if (!e.clientWrites) {
-            String[] writes = e.isAppendOnly()
-                    ? new String[] {"InsertIfAbsent"}
-                    : new String[] {"Put", "InsertIfAbsent", "ReplaceIfUnchanged", "Delete"};
-            for (String verb : writes) {
-                w.println();
-                w.println("    @Override");
-                w.println("    public " + msgs + ".RecordWriteResult " + lower(verb + t)
-                        + "(Caller caller, " + msgs + "." + verb + t + "Request req) throws ProtoException {");
-                w.println("        return write(req, req.getDurability(), req.getTraceId());");
-                w.println("    }");
-            }
+        String[] writes = e.isAppendOnly()
+                ? new String[] {"InsertIfAbsent"}
+                : new String[] {"Put", "InsertIfAbsent", "ReplaceIfUnchanged", "Delete"};
+        for (String verb : writes) {
+            w.println();
+            w.println("    @Override");
+            w.println("    public " + msgs + ".RecordWriteResult " + lower(verb + t)
+                    + "(Caller caller, " + msgs + "." + verb + t + "Request req) throws ProtoException {");
+            w.println("        return write(req, req.getDurability(), req.getTraceId());");
+            w.println("    }");
         }
 
         // Snapshot, then the store's committed changes. The revision is read
@@ -669,39 +658,19 @@ public final class RecordMapImplGenerator {
                 + "ChangesRequest req) throws ProtoException {");
         w.println("        requireHotReadable();");
         w.println("        RecordStore store = store();");
-        if (nsGetter == null) {
-            // Every entry: the record has no namespace, and all of it is this
-            // instance's tenant's. The store's own config push feed calls this
-            // with no caller (tacplus#927) and puts each entry at the snapshot's
-            // revision. After a replay, or on a member that joined after the
-            // write, this member's feed has delivered none of them and its last
-            // revision is 0, which a publisher refuses, so the store raises it to
-            // the entries' own revisions, but no higher than the last revision
-            // applied before the scan (RecordStore.scanSnapshot): an entry that
-            // changed during the scan may be above it, and the feed hands that
-            // change on.
-            w.println("        long generation = store.feed().generation();");
-            w.println("        java.util.List<" + fqn + "> snapshot = new ArrayList<>();");
-            w.println("        long revision = store.watchRevision(\"" + e.fullName() + "\", req.getFromRevision(),");
-            w.println("                () -> store.scanSnapshot(\"" + e.fullName() + "\", " + fqn + ".class, snapshot));");
-            w.println("        return new " + COLLECTION_RUNTIME + ".WatchSource<>(");
-            w.println("                \"recordchanges." + e.fullName() + "@\" + generation, snapshot.iterator(), revision,");
-            w.println("                () -> changes(store.feed().watch(\"" + e.fullName() + "\", null, generation, req.getFromRevision()), c -> {");
-        } else {
-            w.println("        // \"\" is a fleet-wide (/system) caller's: every namespace.");
-            w.println("        String ns = req." + nsGetter + "();");
-            w.println("        long generation = store.feed().generation();");
-            w.println("        java.util.List<" + fqn + "> snapshot = new ArrayList<>();");
-            w.println("        long revision = store.watchRevision(\"" + e.fullName() + "\", req.getFromRevision(), () -> {");
-            w.println("            long cursor = store.feed().lastRevision(\"" + e.fullName() + "\");");
-            w.println("            store.scan(\"" + e.fullName() + "\", " + fqn + ".class,");
-            w.println("                    ev -> ns.isEmpty() || ns.equals(ev." + nsGetter + "()), snapshot::add);");
-            w.println("            return cursor;");
-            w.println("        });");
-            w.println("        return new " + COLLECTION_RUNTIME + ".WatchSource<>(");
-            w.println("                \"recordchanges." + e.fullName() + "@\" + generation + \"/\" + ns, snapshot.iterator(), revision,");
-            w.println("                () -> changes(store.feed().watch(\"" + e.fullName() + "\", ns.isEmpty() ? null : ns, generation, req.getFromRevision()), c -> {");
-        }
+        w.println("        // \"\" is a fleet-wide (/system) caller's: every namespace.");
+        w.println("        String ns = req." + nsGetter + "();");
+        w.println("        long generation = store.feed().generation();");
+        w.println("        java.util.List<" + fqn + "> snapshot = new ArrayList<>();");
+        w.println("        long revision = store.watchRevision(\"" + e.fullName() + "\", req.getFromRevision(), () -> {");
+        w.println("            long cursor = store.feed().lastRevision(\"" + e.fullName() + "\");");
+        w.println("            store.scan(\"" + e.fullName() + "\", " + fqn + ".class,");
+        w.println("                    ev -> ns.isEmpty() || ns.equals(ev." + nsGetter + "()), snapshot::add);");
+        w.println("            return cursor;");
+        w.println("        });");
+        w.println("        return new " + COLLECTION_RUNTIME + ".WatchSource<>(");
+        w.println("                \"recordchanges." + e.fullName() + "@\" + generation + \"/\" + ns, snapshot.iterator(), revision,");
+        w.println("                () -> changes(store.feed().watch(\"" + e.fullName() + "\", ns.isEmpty() ? null : ns, generation, req.getFromRevision()), c -> {");
         w.println("                    try {");
         w.println("                        return " + msgs + "." + t + "WatchChange.newBuilder()");
         w.println("                                .setType(changeType(c.kind))");
