@@ -540,6 +540,7 @@ public final class RecordStore {
     /**
      * Capture a namespace-free Watch snapshot with its revision: from the same pinned reader on the disk tier;
      * over the resident maps, from the rows' revisions, capped at the last revision applied before the scan.
+     * Only the tests call it: every record the plane serves has a namespace.
      */
     public <T extends Message> long scanSnapshot(String name, Class<T> rowClass, List<T> snapshot) {
         AtomicLong cursor = new AtomicLong(feed.lastRevision(name));
@@ -1063,7 +1064,7 @@ public final class RecordStore {
         return applyHere(ops, Durability.forNumber(request.getDurabilityValue()), request.getTraceId());
     }
 
-    /** A single write from a client RPC, under that request's trace_id. */
+    /** A single write under its caller's trace_id. Only the tests call it: the plane writes through {@link #apply}. */
     Query.RecordWriteResult write(WriteOp op, String traceId) throws ProtoException {
         if (isSequencer()) {
             return writeHere(op, traceId);
@@ -1777,11 +1778,10 @@ public final class RecordStore {
 
     /**
      * ReplaceIfUnchanged's comparison, made against the stored revision as well
-     * as the row, and a conditional Delete's against the revision; called with
-     * the entry locked.
+     * as the row; called with the entry locked.
      */
     private static void checkUnchanged(WriteOp op, Stored stored, int i, int n) throws ProtoException {
-        if (op.kind != WriteOp.Kind.REPLACE_IF_UNCHANGED && op.kind != WriteOp.Kind.DELETE) {
+        if (op.kind != WriteOp.Kind.REPLACE_IF_UNCHANGED) {
             return;
         }
         String at = n == 1 ? "" : "op " + i + ": ";

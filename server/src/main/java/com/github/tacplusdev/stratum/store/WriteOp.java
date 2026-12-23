@@ -13,7 +13,7 @@ import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.Redo
 import com.github.tacplusdev.stratum.model.types.sys.spec.Spec.Durability;
 
 /**
- * One conditional write from a record-plane operation or a client writer:
+ * One conditional write from a record-plane operation:
  * what it does to which entry, and on what condition.
  */
 public final class WriteOp {
@@ -28,8 +28,8 @@ public final class WriteOp {
     /** The namespace the op is held to: the row's, or a delete's request field. */
     final String namespace;
     /**
-     * REPLACE_IF_UNCHANGED's expected revision, null when it expects a value; a DELETE's when it
-     * is conditional ({@link #deleteIfRevision}, or a purge), null otherwise.
+     * REPLACE_IF_UNCHANGED's expected revision, null when it expects a value; a purge's
+     * ({@link #purge}), null otherwise.
      */
     final Long expectedRevision;
     /** REPLACE_IF_UNCHANGED's expected stored row; null when it expects a revision. */
@@ -88,12 +88,6 @@ public final class WriteOp {
 
     public static WriteOp delete(RecordType type, RedoKey key, String namespace, Durability durability) {
         return new WriteOp(Kind.DELETE, type, key, null, namespace, null, null, durability);
-    }
-
-    /** A DELETE applied only if the entry is still at {@code expectedRevision}; ABORTED otherwise. */
-    public static WriteOp deleteIfRevision(RecordType type, RedoKey key, String namespace, long expectedRevision,
-                                           Durability durability) {
-        return new WriteOp(Kind.DELETE, type, key, null, namespace, expectedRevision, null, durability);
     }
 
     /**

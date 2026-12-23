@@ -108,9 +108,7 @@ public final class RecordStoreGenerator {
         w.println("public final class " + TYPES_CLASS + " implements RecordTypes {");
         w.println();
         for (RecordDiscovery.RecordDecl r : records) {
-            // configpush.TenantSliceRecord alone has no namespace: every entry is
-            // the instance's tenant's (RecordDiscovery.tenantSliceRecord).
-            if (r.storeNamespaceField.isEmpty() && !r.s2sOnly) {
+            if (r.storeNamespaceField.isEmpty()) {
                 throw new IOException(r.fullName() + " declares (spec.record) but no (spec.store_namespace)"
                         + " field; the store cannot hold a row to a tenant it cannot read off the row");
             }
@@ -131,7 +129,7 @@ public final class RecordStoreGenerator {
             String deleted = r.deletedFlagField.isEmpty() ? ""
                     : ", m -> " + cast + ".get" + pascal(r.deletedFlagField) + "(),\n"
                             + "            java.time.Duration.ofSeconds(" + r.deletedMaxAgeSeconds + "L)";
-            w.println("            m -> " + namespaceOf(r, cast) + deleted + ");");
+            w.println("            m -> " + cast + ".get" + pascal(r.storeNamespaceField) + "()" + deleted + ");");
             w.println();
         }
         w.print("    private static final List<RecordType> ALL = List.of(");
@@ -182,9 +180,6 @@ public final class RecordStoreGenerator {
         w.println("        Message req = (Message) op.getField(set);");
         w.println("        switch (req.getDescriptorForType().getName()) {");
         for (RecordDiscovery.RecordDecl r : records) {
-            if (r.clientWrites) {
-                continue;
-            }
             String t = r.typeName;
             String c = constant(r);
             w.println("            case \"Put" + t + "Request\": {");
@@ -211,7 +206,7 @@ public final class RecordStoreGenerator {
             w.println("            case \"Delete" + t + "Request\": {");
             w.println("                Query.Delete" + t + "Request r = (Query.Delete" + t + "Request) req;");
             w.println("                return WriteOp.delete(" + c + ", " + keyOf(r, "r.get" + pascal(r.recordKey) + "()") + ",");
-            w.println("                        " + namespaceOf(r, "r") + ", durability(r.getDurabilityValue()));");
+            w.println("                        r.get" + pascal(r.storeNamespaceField) + "(), durability(r.getDurabilityValue()));");
             w.println("            }");
         }
         w.println("            default:");
@@ -235,11 +230,6 @@ public final class RecordStoreGenerator {
             w.println("    }");
         }
         w.println("}");
-    }
-
-    /** A Java expression reading the namespace off a row or request; "" for a record with none. */
-    private static String namespaceOf(RecordDiscovery.RecordDecl r, String value) {
-        return r.storeNamespaceField.isEmpty() ? "\"\"" : value + ".get" + pascal(r.storeNamespaceField) + "()";
     }
 
     /** A Java expression building the RedoKey of a key value expression. */

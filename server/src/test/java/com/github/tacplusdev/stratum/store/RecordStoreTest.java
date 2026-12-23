@@ -56,7 +56,6 @@ import com.github.tacplusdev.stratum.hazelcast.MemberNetwork;
 import com.github.tacplusdev.stratum.hazelcast.StratumMapConfig;
 import com.github.tacplusdev.stratum.model.types.services.letsencrypt.Letsencrypt.CertMagicState;
 import com.github.tacplusdev.stratum.model.types.services.letsencrypt.Letsencrypt.LetsEncryptCert;
-import com.github.tacplusdev.stratum.model.types.sys.configpush.Configpush;
 import com.github.tacplusdev.stratum.model.types.sys.errors.ProtoException;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoAppend;
 import com.github.tacplusdev.stratum.model.types.sys.redolog.RedoOuterClass.RedoChange;
@@ -2848,36 +2847,28 @@ class RecordStoreTest {
     }
 
     @Test
-    void sliceWritesForwardTheirTraceIdsAndConditionsToTheSequencer() throws Exception {
+    void singleWritesForwardTheirTraceIdsAndConditionsToTheSequencer() throws Exception {
         InMemoryRedoLog redo = new InMemoryRedoLog();
         started(redo);
         RecordStore other = store(member(), redo, Duration.ofSeconds(5));
         waitFor(() -> members.get(1).getCluster().getMembers().size() == 2);
         assertFalse(other.isSequencer());
 
-        TenantSliceWriter writer = new TenantSliceWriter(() -> other);
-        var item = Configpush.TenantSliceRecord.newBuilder().setSliceField(1).build();
+        RecordType type = new StratumRecordTypes().byName(TYPE);
+        var key = StratumRecordTypes.letsEncryptCertKey("a");
         String createTrace = "Qm3xV7pLz9KwR2tYbN8sD4";
         String updateTrace = "s8YP3dXS0vLhWGTrB9F6Ag";
         String deleteTrace = "R7D9Zkbp2qW0UjcJsQ5xHg";
-        var create = Configpush.CreateTenantSliceRecordRequest.newBuilder()
-                .setItem(item).setTargetTenant("acme0001").setTraceId(createTrace).build();
-        long created = writer.createTenantSliceRecord(null, create).getRevision();
-        assertEquals(ProtoException.ALREADY_EXISTS, code(() -> writer.createTenantSliceRecord(null, create)));
-        var get = Configpush.GetTenantSliceRecordRequest.newBuilder().setSliceField(1).setTargetTenant("acme0001").build();
-        assertEquals(created, writer.getTenantSliceRecord(null, get).getRevision());
-        var update = Configpush.UpdateTenantSliceRecordRequest.newBuilder()
-                .setItem(item).setTargetTenant("acme0001").setTraceId(updateTrace);
-        var delete = Configpush.DeleteTenantSliceRecordRequest.newBuilder()
-                .setSliceField(1).setTargetTenant("acme0001").setTraceId(deleteTrace);
-        assertEquals(ProtoException.ABORTED, code(() -> writer.updateTenantSliceRecord(null,
-                update.setExpectedRevision(created + 1).build())));
-        assertEquals(ProtoException.ABORTED, code(() -> writer.deleteTenantSliceRecord(null,
-                delete.setExpectedRevision(created + 1).build())));
-        long updated = writer.updateTenantSliceRecord(null, update.setExpectedRevision(created).build()).getRevision();
-        assertEquals(ProtoException.ABORTED, code(() -> writer.deleteTenantSliceRecord(null,
-                delete.setExpectedRevision(created).build())));
-        writer.deleteTenantSliceRecord(null, delete.setExpectedRevision(updated).build());
+        WriteOp create = WriteOp.insertIfAbsent(type, cert("a", 1), type.durability());
+        long created = other.write(create, createTrace).getRevision();
+        assertEquals(ProtoException.ALREADY_EXISTS, code(() -> other.write(create, createTrace)));
+        assertEquals(created, other.get(TYPE, key, NS, "").revision);
+        assertEquals(ProtoException.ABORTED, code(() -> other.write(
+                WriteOp.replaceIfRevision(type, cert("a", 2), created + 1, type.durability()), updateTrace)));
+        long updated = other.write(
+                WriteOp.replaceIfRevision(type, cert("a", 2), created, type.durability()), updateTrace).getRevision();
+        assertTrue(updated > created);
+        other.write(WriteOp.delete(type, key, NS, type.durability()), deleteTrace);
         assertEquals(List.of(createTrace, updateTrace, deleteTrace), redo.appendTraces());
     }
 

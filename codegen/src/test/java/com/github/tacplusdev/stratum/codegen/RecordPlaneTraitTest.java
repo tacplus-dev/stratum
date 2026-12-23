@@ -5,6 +5,7 @@ package com.github.tacplusdev.stratum.codegen;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -224,5 +225,39 @@ class RecordPlaneTraitTest {
                 + "StratumRecordTypes.demoEventKey(req.getEventId()), req.getNamespace(), req.getTraceId());"), maps);
         assertTrue(maps.contains("return write(req, req.getDurability(), req.getTraceId());"), maps);
         assertTrue(maps.contains(".addOps(op).setDurability(durability).setTraceId(traceId).build()"), maps);
+    }
+
+    /** Every record names its tenant: one with no (spec.store_namespace) field is refused by both generators. */
+    @Test
+    void aRecordWithNoNamespaceFieldFailsTheBuild(@TempDir Path dir, @TempDir Path out) throws IOException {
+        Path protoRoot = traitTree(dir);
+        Path demo = protoRoot.resolve("vservices/demo.proto");
+        Files.writeString(demo, Files.readString(demo).replace(" [(spec.store_namespace) = true]", ""));
+        VServiceDiscovery.HostedVService s2s = VServiceDiscovery.discoverRecordPlane(protoRoot, "stratum").s2s;
+        List<RecordDiscovery.RecordDecl> records = RecordDiscovery.discover(protoRoot);
+        assertEquals("", records.get(0).storeNamespaceField);
+
+        assertTrue(assertThrows(IOException.class, () -> RecordMapImplGenerator.generate(out, s2s, records))
+                .getMessage().contains("(spec.store_namespace)"));
+        assertTrue(assertThrows(IOException.class, () -> RecordStoreGenerator.generate(out, records))
+                .getMessage().contains("(spec.store_namespace)"));
+    }
+
+    /** An integer key: its redo key is the integer, and its pages keep numeric order. */
+    @Test
+    void anIntegerKeyKeepsItsTypeAndPagesInNumericOrder(@TempDir Path dir, @TempDir Path out) throws IOException {
+        Path protoRoot = traitTree(dir);
+        Path demo = protoRoot.resolve("vservices/demo.proto");
+        Files.writeString(demo, Files.readString(demo).replace("string event_id", "int32 event_id"));
+        List<RecordDiscovery.RecordDecl> records = RecordDiscovery.discover(protoRoot);
+        RecordMapImplGenerator.generate(out, VServiceDiscovery.discoverRecordPlane(protoRoot, "stratum").s2s, records);
+        RecordStoreGenerator.generate(out, records);
+
+        Path pkg = out.resolve("com/github/tacplusdev/stratum");
+        String maps = Files.readString(pkg.resolve("StratumRecordMaps.java"));
+        String types = Files.readString(pkg.resolve("StratumRecordTypes.java"));
+        assertTrue(maps.contains("ev -> java.util.List.of(StratumHandler.i64Key(ev.getEventId())));"), maps);
+        assertTrue(types.contains("public static RedoKey demoEventKey(int key) {"), types);
+        assertTrue(types.contains("return RedoKey.newBuilder().setIntKey(key).build();"), types);
     }
 }

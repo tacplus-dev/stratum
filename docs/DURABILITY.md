@@ -100,6 +100,7 @@ holds writes up.
    held but fewer than W members did is decided only once W members hold it.
 5. **Rebuild.** The store receives that baseline as one snapshot (each row once, at its final value, with its
    revision and deletion stamp, and the revision floor, below) and removes every logged row it does not hold.
+   A row of a record type this build no longer has is not held in memory, but every baseline keeps it.
    Every reign rebuilds, even when the store's own place in `stratum.meta` was lost, so partitions lost when
    two members crash at once come back from the journal. MEMORY rows are left as they are.
 
@@ -170,7 +171,7 @@ Nothing can read or watch a write before W members have it on disk.
 | Answer | When |
 |---|---|
 | `ALREADY_EXISTS` | `InsertIfAbsent` on a present entry |
-| `ABORTED` | `ReplaceIfUnchanged` on an entry whose revision (or stored row) is not the expected one; a config-push `UpdateTenantSliceRecord` or `DeleteTenantSliceRecord` whose `expected_revision` is not the stored one |
+| `ABORTED` | `ReplaceIfUnchanged` on an entry whose revision (or stored row) is not the expected one |
 | `NOT_FOUND` | `ReplaceIfUnchanged` or `Delete` on an absent entry, or on one held to another namespace |
 | `PERMISSION_DENIED` | `Put` over an entry held to another namespace |
 | `INVALID_ARGUMENT` | an empty operation, one naming an entry twice, or one whose line would exceed `max_line_bytes` |
@@ -260,9 +261,8 @@ write per member.
   members lost at once) breaks until the next reign's replay rebuilds them: reads are refused until then
   (below, Reads wait for the reign).
 - **A watch the store ends is woken at once**, idle or not: every end (a reign's reset, a gap in this
-  member's topic, shutdown) goes through the subscription's end, which wakes its reader, so the store's own
-  config push feed, which no write wakes, watches again and gets a fresh snapshot (`ReplicatedJournalTest`
-  runs the reign's reset).
+  member's topic, shutdown) goes through the subscription's end, which wakes its reader with no
+  write, so a watcher watches again and gets a fresh snapshot (`ReplicatedJournalTest` runs the reign's reset).
 - **Resume** within the last 4096 changes per record type (`ChangeFeed.HISTORY`); older is `OUT_OF_RANGE`.
 - **A reign restores rows, not their change history.** A watch resuming from a revision issued before it is
   answered `OUT_OF_RANGE` (`RecordStore.watchRevision`), and re-watches from 0. The sequencer publishes

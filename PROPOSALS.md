@@ -241,13 +241,10 @@ the looper then marks it `promoted` or `declined` here with the date.
   move or except here. Either looper-scan should treat `ci/trivy.sh` as a CI tool script (it isn't `ci/tools.sh`),
   or stratum should install trivy through a `ci/tools.sh`. Then the next trivy release gets moved, and an advisory
   still open gets an exception that expires. It needs a looper decision, so it isn't filed as a stratum bug.
-- **A watch snapshot's revision after a replay** (2026-12-01, #62): `Watch<T>Changes` answers its snapshot at
-  `ChangeFeed.lastRevision(type)`, which counts only what this member's feed delivered: after a replay, or on a
-  member that joined after the last write, it is 0 though the rows have revisions. #62 fixed it for
-  `TenantSliceRecord`, whose config push feed puts every entry at that revision (0 is refused), by taking the
-  highest entry revision too (`RecordStore.revision`). Other types' watchers get 0 as their resume point, which
-  replays from the start: harmless, but wrong. The same max in the generic watch, or the store recording the
-  replayed revisions in the feed, would make it right for all.
+- **Store calls only the tests make** (2026-12-22, tacplus-dev/kernel#134): with the config push record gone, no
+  production code calls `RecordStore.write` (with `WriteOp.Forwarded` and `SequencerCall.write`, its forward to the
+  sequencer), `RecordStore.revision` or `RecordStore.scanSnapshot`. The store's tests are written on them. Removing
+  them means moving those tests to `apply` and `watchRevision` first.
 - **The revision high-water mark in the redo's snapshot** (2026-12-08, #82): stratum keeps the next revision
   above every one issued by appending a revision floor entry (`stratum/revision-floor`) to its own log, since
   the snapshot a compaction leaves holds only live entries and its header only a seq. The contract could carry
@@ -269,3 +266,5 @@ the looper then marks it `promoted` or `declined` here with the date.
 - **Call redo as the `/system` service on tacplus 2.6.16, and release it** (#54): approved for Jody 2026-11-28 and
   built: #53 landed the relock and the unrouted `GrpcRedoLog`, #54 the test that the append and the replay name no
   tenant (`GrpcRedoLogTest`); it is released as the 0.2 line's next patch. Its deploy moves with tacplus-dev/redo#19.
+- **A watch snapshot's revision after a replay** (2026-12-01, #62): promoted, done with tacplus#1277
+  (2026-12-20): every resident type's snapshot is at least at the store's last revision applied before its scan.
